@@ -82,3 +82,16 @@ class BookingAgreementGenerate(InputSchema):
     residential_address: str | None = Field(default=None, max_length=500)
     fields: dict[str, str | None] = Field(default_factory=dict)
     notes: str | None = Field(default=None, max_length=2000)
+
+
+class CustomerBookingAgreement(ReadSchema):
+    """What a customer sees of their booking's agreement: only once the property team has
+    approved it (a draft under review is not shown)."""
+
+    document_id: uuid.UUID
+    reference: str
+    status: str = Field(description="APPROVED (ready for signing) or SIGNED.")
+    lifecycle: str
+    generated_on: date
+    signed_on: date | None
+    has_signed_copy: bool

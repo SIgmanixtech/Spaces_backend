@@ -315,6 +315,10 @@ class CustomerService:
         )
         return self.booking(booking.id)
 
+    def own_booking(self, booking_id: uuid.UUID) -> Booking:
+        """One of the customer's bookings; 404 for anyone else's."""
+        return self._own_booking(booking_id)
+
     def _own_booking(self, booking_id: uuid.UUID) -> Booking:
         booking = self.session.scalar(select(Booking).where(Booking.id == booking_id, self._mine()))
         if booking is None:

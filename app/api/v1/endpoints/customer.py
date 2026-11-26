@@ -23,11 +23,12 @@ from app.api.v1.endpoints.agreements import agreement_read
 from app.api.v1.endpoints.files import Storage, StorageFactory
 from app.core.errors import ForbiddenError, NotFoundError
 from app.core.security import TokenVerifier
-from app.models.agreement import ContractDocument
+from app.models.agreement import BookingDocument, ContractDocument
 from app.models.enums import BookingStatus
 from app.models.user import AppUser
 from app.schemas.agreement import AgreementDetails, AgreementRead, DocumentRead, LinkRead
 from app.schemas.auth import SessionRead
+from app.schemas.booking_agreement import CustomerBookingAgreement
 from app.schemas.client import (
     ContractFromBooking,
     CustomerBooking,
@@ -60,6 +61,7 @@ from app.services.auth import (
     get_auth_gateway,
     open_session,
 )
+from app.services.booking_agreements import LIFECYCLE, BookingAgreementService
 from app.services.catalogue import CatalogueService
 from app.services.client_access import NOT_ACTIVATED, ClientAccessService
 from app.services.customer_billing import CustomerBillingService
@@ -208,6 +210,57 @@ def my_booking(
     user: SignedInCustomer, session: DbSession, booking_id: uuid.UUID
 ) -> CustomerBooking:
     return CustomerService(session, user).booking(booking_id)
+
+
+@router.get(
+    "/bookings/{booking_id}/agreement",
+    response_model=CustomerBookingAgreement | None,
+    responses={**PROTECTED, **NOT_FOUND},
+    summary="My booking's agreement, once the property team has approved it",
+)
+def my_booking_agreement(
+    user: SignedInCustomer, session: DbSession, booking_id: uuid.UUID
+) -> CustomerBookingAgreement | None:
+    booking = CustomerService(session, user).own_booking(booking_id)
+    shown = [
+        d
+        for d in BookingAgreementService(session, user).documents(booking.id)
+        if d.status in ("APPROVED", "SIGNED")
+    ]
+    if not shown:
+        return None
+    doc = shown[0]  # newest first
+    return CustomerBookingAgreement(
+        document_id=doc.id,
+        reference=doc.reference,
+        status=doc.status,
+        lifecycle=LIFECYCLE.get(doc.status, doc.status),
+        generated_on=doc.generated_on,
+        signed_on=doc.signed_on,
+        has_signed_copy=doc.signed_object_path is not None,
+    )
+
+
+@router.get(
+    "/booking-documents/{document_id}/download",
+    response_model=LinkRead,
+    responses={**PROTECTED, **NOT_FOUND},
+    summary="A short-lived link to my booking agreement (DOCX) or its signed copy (PDF)",
+)
+def download_my_booking_agreement(
+    user: SignedInCustomer,
+    session: DbSession,
+    storage: Storage,
+    document_id: uuid.UUID,
+    signed: bool = False,
+) -> LinkRead:
+    document = session.get(BookingDocument, document_id)
+    if document is None or document.status not in ("APPROVED", "SIGNED"):
+        raise NotFoundError("Document not found.")
+    # Raises 404 unless the booking is this customer's.
+    CustomerService(session, user).own_booking(document.booking_id)
+    url = BookingAgreementService(session, user, storage).link(document_id, signed=signed)
+    return LinkRead(url=url, expires_in=300)
 
 
 @router.post(
