@@ -3,7 +3,8 @@
 Nothing financial is decided here (D5-D7 stay open):
 - Lines are the three charge categories, amounts as entered. Suggestions come only from
   approved contract terms (the agreed monthly rent) and reviewed expenses; the admin
-  chooses. No tax, frequency, due-date rule, late fee or discount. Total = sum of lines.
+  chooses. No frequency, due-date rule, late fee or discount. Total = sum of lines, plus
+  GST when the invoice has it: as recorded on the contract, or entered (invoice_tax.py).
 - A reviewed expense reaches at most one invoice, at its reviewed total (its amount plus
   the tax its agreed term gives, as on the Reimbursements screen); cancelling the invoice
   releases it.
@@ -19,6 +20,7 @@ from __future__ import annotations
 
 import uuid
 from collections import defaultdict
+from collections.abc import Callable
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any, Literal
@@ -59,14 +61,26 @@ from app.services.accounts import AccountService
 from app.services.base import commit, flush, log_activity
 from app.services.contracts import ContractService, group_members
 from app.services.invoice_drafts import (
+    LEASE,
     MAINTENANCE,
     agreed_maintenance,
+    charge_description,
     last_maintenance,
     release_expenses,
 )
-from app.services.invoice_pdf import invoice_details, invoice_pdf
+from app.services.invoice_pdf import invoice_details, invoice_pdf, seller_signature
+from app.services.invoice_tax import (
+    check_invoice_gst,
+    contract_gst,
+    financial_year,
+    has_gst,
+    invoice_totals,
+    issue_problems,
+    take_number,
+)
 from app.services.occupancy import business_today
 from app.services.reimbursements import tax_on
+from app.storage import ObjectStorage, StorageError
 
 CATEGORY_LABEL = {
     ChargeCategory.SPACE_FEE: "Space Fee",
@@ -133,12 +147,13 @@ class InvoiceService:
             raise NotFoundError("Invoice not found.")
         return invoice
 
-    def _contract_of(self, tenant: Tenant, contract_id: uuid.UUID | None) -> None:
+    def _contract_of(self, tenant: Tenant, contract_id: uuid.UUID | None) -> TenantOccupancy | None:
         if contract_id is None:
-            return
+            return None
         contract = self.session.get(TenantOccupancy, contract_id)
         if contract is None or contract.tenant_id != tenant.id:
             raise BadRequestError("The contract must be one of this account's contracts.")
+        return contract
 
     def _draft(self, invoice: Invoice) -> None:
         if invoice.status != InvoiceStatus.DRAFT:
@@ -152,12 +167,15 @@ class InvoiceService:
         waiting: dict[uuid.UUID, Decimal] = defaultdict(lambda: ZERO)
         if not ids:
             return totals, paid, waiting
-        for invoice_id, amount in self.session.execute(
-            select(InvoiceLine.invoice_id, func.sum(InvoiceLine.amount))
-            .where(InvoiceLine.invoice_id.in_(ids))
-            .group_by(InvoiceLine.invoice_id)
+        amounts: dict[tuple, list[Decimal]] = defaultdict(list)
+        for invoice_id, treatment, rate, amount in self.session.execute(
+            select(Invoice.id, Invoice.gst_treatment, Invoice.gst_rate, InvoiceLine.amount)
+            .join(InvoiceLine, InvoiceLine.invoice_id == Invoice.id)
+            .where(Invoice.id.in_(ids))
         ):
-            totals[invoice_id] = amount
+            amounts[(invoice_id, treatment, rate)].append(amount)
+        for (invoice_id, treatment, rate), lines in amounts.items():
+            totals[invoice_id] = invoice_totals(lines, treatment, rate).total
         for invoice_id, status, amount in self.session.execute(
             select(Payment.invoice_id, Payment.status, func.sum(Payment.amount))
             .where(Payment.invoice_id.in_(ids), Payment.status.in_(COUNTED))
@@ -202,6 +220,9 @@ class InvoiceService:
         out = []
         for i in invoices:
             total = totals[i.id]
+            parts = invoice_totals(
+                [line.amount for line in lines[i.id]], i.gst_treatment, i.gst_rate
+            )
             by_category: dict[str, Decimal] = defaultdict(lambda: ZERO)
             for line in lines[i.id]:
                 by_category[line.category] += line.amount
@@ -214,6 +235,13 @@ class InvoiceService:
                 InvoiceRead(
                     id=i.id,
                     reference=i.reference,
+                    invoice_number=i.invoice_number,
+                    gst_treatment=i.gst_treatment,
+                    gst_rate=i.gst_rate,
+                    taxable=parts.taxable,
+                    cgst=parts.cgst,
+                    sgst=parts.sgst,
+                    round_off=parts.round_off,
                     account_id=i.account_id,
                     tenant_name=tenants.get(i.account_id, ""),
                     contract_id=i.contract_id,
@@ -270,23 +298,66 @@ class InvoiceService:
             statement = statement.where(Invoice.status == status)
         if query.search:
             statement = statement.where(
-                text_search([Invoice.reference, Tenant.name, Tenant.company_name], query.search)
+                text_search(
+                    [
+                        Invoice.reference,
+                        Invoice.invoice_number,
+                        Tenant.name,
+                        Tenant.company_name,
+                    ],
+                    query.search,
+                )
             )
         statement = statement.order_by(Invoice.invoice_date.desc(), Invoice.created_at.desc())
         rows, total = paginate_rows(self.session, statement, query)
         return self._reads([r[0] for r in rows]), total
 
     def get(self, invoice_id: uuid.UUID) -> InvoiceRead:
-        return self._reads([self._invoice(invoice_id)])[0]
-
-    def pdf(self, invoice_id: uuid.UUID) -> tuple[str, bytes]:
-        """Any invoice as a PDF; a draft or cancelled one is marked as such."""
         invoice = self._invoice(invoice_id)
-        return invoice.reference, invoice_pdf(self.session, invoice, self._reads([invoice])[0])
+        read = self._reads([invoice])[0]
+        if invoice.status == InvoiceStatus.DRAFT:
+            read.issue_problems = self._problems(invoice)
+        return read
+
+    def _problems(self, invoice: Invoice) -> list[str]:
+        return issue_problems(
+            self.session,
+            invoice,
+            set(
+                self.session.scalars(
+                    select(InvoiceLine.category).where(InvoiceLine.invoice_id == invoice.id)
+                )
+            ),
+            self.session.get(TenantOccupancy, invoice.contract_id) if invoice.contract_id else None,
+            invoice_details(self.session, invoice),
+        )
+
+    def pdf(
+        self, invoice_id: uuid.UUID, storage: Callable[[], ObjectStorage] | None = None
+    ) -> tuple[str, bytes]:
+        """Any invoice as a PDF; a draft or cancelled one is marked as such. ``storage`` is
+        needed only for an issued invoice with a signature, which is never left out."""
+        invoice = self._invoice(invoice_id)
+        signature = None
+        if invoice.seller_signature_path and invoice.status == InvoiceStatus.ISSUED:
+            try:
+                if storage is None:
+                    raise StorageError("File storage is not configured.")
+                signature = storage().get(invoice.seller_signature_path)
+            except StorageError as exc:
+                raise ConflictError(
+                    "The signature on this invoice could not be read. Try again later."
+                ) from exc
+        data = invoice_pdf(self.session, invoice, self._reads([invoice])[0], signature)
+        return invoice.invoice_number or invoice.reference, data
 
     def create(self, values: dict[str, Any]) -> InvoiceRead:
         account, tenant = self._account(values["account_id"])
-        self._contract_of(tenant, values.get("contract_id"))
+        contract = self._contract_of(tenant, values.get("contract_id"))
+        if values.get("gst_treatment") is None and values.get("gst_rate") is None:
+            treatment, rate = contract_gst(contract)
+            values = {**values, "gst_treatment": treatment, "gst_rate": rate}
+        check_invoice_gst(values.get("gst_treatment"), values.get("gst_rate"))
         invoice = Invoice(**values, created_by=self.actor.id, updated_by=self.actor.id)
         self.session.add(invoice)
         flush(self.session)
@@ -317,6 +388,7 @@ class InvoiceService:
             and invoice.period_end < invoice.period_start
         ):
             raise BadRequestError("The period cannot end before it starts.")
+        check_invoice_gst(invoice.gst_treatment, invoice.gst_rate)
         if changed:
             invoice.updated_by = self.actor.id
             self._log(
@@ -436,8 +508,7 @@ class InvoiceService:
                 out.append(
                     LineSuggestion(
                         category=ChargeCategory.SPACE_FEE,
-                        description=f"Space Fee, contract {contract.reference} (monthly rent "
-                        "as agreed)",
+                        description=charge_description(self.session, LEASE, members),
                         amount=sum(rents),  # type: ignore[arg-type]
                         expense_id=None,
                         source=f"Contract {contract.reference}: agreed monthly rent",
@@ -463,7 +534,7 @@ class InvoiceService:
                 out.append(
                     LineSuggestion(
                         category=ChargeCategory.MAINTENANCE_FEE,
-                        description=f"Maintenance Fee, contract {contract.reference}",
+                        description=charge_description(self.session, MAINTENANCE, members),
                         amount=amount,
                         expense_id=None,
                         source=source,
@@ -519,17 +590,27 @@ class InvoiceService:
         )
         if not lines or totals[invoice.id] <= 0:
             raise ConflictError("Add at least one line with an amount before issuing.")
+        problems = self._problems(invoice)
+        if problems:
+            raise ConflictError("Before this invoice is issued: " + " ".join(problems))
+        details = invoice_details(self.session, invoice)
+        if details is not None and has_gst(invoice.gst_treatment):
+            gstin = details["seller"]["gstin"]
+            number = take_number(self.session, gstin, financial_year(invoice.invoice_date))
+            invoice.number_gstin, invoice.invoice_number = gstin, number
         invoice.status = InvoiceStatus.ISSUED.value
         invoice.issued_at = datetime.now(UTC)
         invoice.issued_by = self.actor.id
-        details = invoice_details(self.session, invoice)
         if details is not None:
             invoice.issued_details = details
+            invoice.seller_signature_path = seller_signature(self.session, invoice)
         self._log(
             "invoices",
             "issued",
             invoice.id,
-            f"Invoice {invoice.reference} issued: {invoice.currency} {totals[invoice.id]}.",
+            f"Invoice {invoice.reference} issued"
+            + (f" as {invoice.invoice_number}" if invoice.invoice_number else "")
+            + f": {invoice.currency} {totals[invoice.id]}.",
         )
         commit(self.session)
         return self.get(invoice.id)
@@ -579,7 +660,7 @@ class InvoiceService:
         )
         invoices = dict(
             self.session.execute(
-                select(Invoice.id, Invoice.reference).where(
+                select(Invoice.id, func.coalesce(Invoice.invoice_number, Invoice.reference)).where(
                     Invoice.id.in_({p.invoice_id for p in payments})
                 )
             ).all()
@@ -631,7 +712,13 @@ class InvoiceService:
         if query.search:
             statement = statement.where(
                 text_search(
-                    [Payment.reference, Payment.external_reference, Invoice.reference, Tenant.name],
+                    [
+                        Payment.reference,
+                        Payment.external_reference,
+                        Invoice.reference,
+                        Invoice.invoice_number,
+                        Tenant.name,
+                    ],
                     query.search,
                 )
             )

@@ -362,8 +362,13 @@ def by_purpose(api: TestClient, **query: str) -> dict[str, dict]:
 
 
 def test_the_lease_and_maintenance_have_their_own_invoices(api: TestClient, hub: dict) -> None:
-    profile_for(api, hub["property"]["id"])
-    active_contract(api, new_tenant(api)["id"], hub, maintenance_charge="1500", **GST)
+    codes = {"lease_sac_code": "997212", "maintenance_sac_code": "997212"}
+    profile = profile_for(api, hub["property"]["id"], **codes)
+    api.put(
+        f"{ADMIN}/company-profiles/{profile['id']}/next-invoice-number", json={"next_number": 1}
+    )
+    owner = new_tenant(api, registered_address="1 Test Road, Hyderabad")
+    active_contract(api, owner["id"], hub, maintenance_charge="1500", **GST)
     first = run(api)
     assert (len(first["created"]), first["skipped"]) == (2, [])
     made = by_purpose(api)
@@ -373,14 +378,16 @@ def test_the_lease_and_maintenance_have_their_own_invoices(api: TestClient, hub:
     assert made["LEASE"]["reference"] != made["MAINTENANCE"]["reference"]
     for invoice in made.values():
         assert invoice["status"] == "DRAFT" and invoice["automatic"] == "MONTHLY"
-        assert "18.00% GST. It is NOT on this draft" in invoice["notes"]
+        assert "this adds 18.00% GST, shown as CGST and SGST" in invoice["notes"]
         # Neither offers the other's charge, which would be charged twice.
         path = f"{ADMIN}/invoices/{invoice['id']}"
         assert api.get(f"{path}/suggestions").json() == []
         text = "".join(
             p.extract_text() for p in PdfReader(io.BytesIO(api.get(f"{path}/pdf").content)).pages
         )
-        assert f"For: {invoice['purpose'].title()}" in text
+        lease = invoice["purpose"] == "LEASE"
+        assert ("Lease Services" in text) is lease
+        assert ("Maintenance Charges" in text) is not lease
     again = run(api)
     assert (again["created"], again["already_drafted"]) == ([], 2)
     # Each is decided on its own: cancelling one neither repeats it nor touches the other.
@@ -508,7 +515,7 @@ def test_a_quarterly_contract_is_billed_for_three_months_once(
     assert lines(drafts["MAINTENANCE"]) == [("MAINTENANCE_FEE", 300.3)]
     for draft in drafts.values():
         assert (draft["period_start"], draft["period_end"]) == (start.isoformat(), end.isoformat())
-        assert "3 months at INR" in draft["lines"][0]["description"]
+        assert "3 months at INR" in draft["notes"]
     # Nothing more for any other day of the quarter; the next one starts the day after.
     for day in (start + timedelta(days=45), end):
         result = MonthlyDrafts(db_session).run(on=day)

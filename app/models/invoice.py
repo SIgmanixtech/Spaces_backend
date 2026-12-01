@@ -6,12 +6,15 @@ Built without the open billing decisions (D5-D7), so nothing is invented:
   suggested from the contract's agreed rent, and Reimbursement Fee lines come only from
   reviewed expenses, each invoiced at most once (BR-029). No tax, frequency, due-date rule,
   late fee or discount is calculated; the total is the sum of the lines (BR-018).
+- 1 Dec 2026 (migration 0032): an invoice can have GST, at the rate recorded on its
+  contract or entered. Its total then adds it, rounded to the rupee (invoice_tax.py).
 - Payments are recorded against one issued invoice and count only once verified (BR-019);
   the same reference is refused twice, and payments never exceed the invoice total.
 - Security deposits and advances are not invoiced or paid here (BR-010, BR-030).
 - Drafts are also made automatically, monthly and for bookings (1 Dec 2026, migration
   0028; app/services/invoice_drafts.py). An admin still checks and issues each one.
-References: INV-YYYY-NNNNNN and PAY-YYYY-NNNNNN (D7's proposed format).
+References: INV-YYYY-NNNNNN and PAY-YYYY-NNNNNN (D7's proposed format). A tax invoice also
+gets its own number when it is issued (INV 26-27-065).
 """
 
 import uuid
@@ -31,13 +34,20 @@ from sqlalchemy import (
     Sequence,
     String,
     Text,
+    UniqueConstraint,
     text,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.base import Base
-from app.models.enums import ChargeCategory, InvoiceStatus, PaymentMethod, PaymentStatus
+from app.models.enums import (
+    ChargeCategory,
+    InvoiceStatus,
+    PaymentMethod,
+    PaymentStatus,
+    TaxTreatment,
+)
 from app.models.mixins import TimestampMixin, UUIDPrimaryKeyMixin, enum_check
 
 invoice_reference_seq = Sequence("invoice_reference_seq", metadata=Base.metadata)
@@ -59,6 +69,20 @@ class Invoice(UUIDPrimaryKeyMixin, TimestampMixin, Base):
             "(status = 'CANCELLED') = (cancelled_at IS NOT NULL AND cancel_reason IS NOT NULL)",
             name="cancellation_recorded",
         ),
+        enum_check("gst_treatment", TaxTreatment),
+        CheckConstraint(
+            "gst_rate IS NULL OR (gst_rate > 0 AND gst_rate <= 100)", name="gst_rate_range"
+        ),
+        CheckConstraint(
+            "(COALESCE(gst_treatment, 'EXEMPT') <> 'EXEMPT') = (gst_rate IS NOT NULL)",
+            name="gst_rate_with_treatment",
+        ),
+        CheckConstraint(
+            "(invoice_number IS NULL) = (number_gstin IS NULL)", name="number_with_gstin"
+        ),
+        CheckConstraint("invoice_number IS NULL OR status <> 'DRAFT'", name="number_once_issued"),
+        # A seller's tax invoice number is never used twice, also once cancelled.
+        UniqueConstraint("number_gstin", "invoice_number", name="uq_invoices_number"),
         # A booking has at most one invoice that is not cancelled (migration 0028).
         Index(
             "uq_invoices_booking",
@@ -89,7 +113,15 @@ class Invoice(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     )
     # The contract and month an automatic monthly draft is for; unique even once cancelled.
     auto_key: Mapped[str | None] = mapped_column(String(80), unique=True)
-    # Seller and buyer as printed, kept when the invoice is issued.
+    # The tax invoice number, given when it is issued, and the GSTIN whose series it is in.
+    invoice_number: Mapped[str | None] = mapped_column(String(16))
+    number_gstin: Mapped[str | None] = mapped_column(String(15))
+    # Empty: no GST is worked out, as for every invoice before migration 0032.
+    gst_treatment: Mapped[str | None] = mapped_column(String(16))
+    gst_rate: Mapped[Decimal | None] = mapped_column(Numeric(5, 2))
+    # The seller's signature image as it was when issued.
+    seller_signature_path: Mapped[str | None] = mapped_column(String(500))
+    # Seller, buyer and property as printed, kept when the invoice is issued.
     issued_details: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
     status: Mapped[str] = mapped_column(
         String(16), nullable=False, server_default=InvoiceStatus.DRAFT.value, index=True
@@ -112,6 +144,20 @@ class Invoice(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     updated_by: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("app_users.id", ondelete="SET NULL")
     )
+
+
+class InvoiceSeries(Base):
+    """The last tax invoice number used by a GSTIN in a financial year (migration 0032)."""
+
+    __tablename__ = "invoice_series"
+    __table_args__ = (
+        CheckConstraint("last_number >= 0", name="not_negative"),
+        CheckConstraint("financial_year ~ '^[0-9]{2}-[0-9]{2}$'", name="financial_year_format"),
+    )
+
+    gstin: Mapped[str] = mapped_column(String(15), primary_key=True)
+    financial_year: Mapped[str] = mapped_column(String(5), primary_key=True)
+    last_number: Mapped[int] = mapped_column(Integer, nullable=False)
 
 
 class InvoiceLine(UUIDPrimaryKeyMixin, TimestampMixin, Base):

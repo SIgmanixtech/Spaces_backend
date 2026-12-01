@@ -141,7 +141,8 @@ def test_the_preview_takes_the_spaces_own_pricing_and_works_out_the_month(
     assert [(line["category"], float(line["amount"])) for line in invoice["lines"]] == [
         ("SPACE_FEE", 115_500),
     ]
-    assert float(invoice["total"]) == 115_500
+    assert (float(invoice["cgst"]), float(invoice["sgst"])) == (10_395, 10_395)
+    assert float(invoice["total"]) == 136_290
     # Maintenance has an invoice of its own (1 Dec 2026).
     other = q["maintenance_invoice"]
     assert (other["period_start"], other["period_end"]) == ("2030-03-15", "2030-04-14")
@@ -153,7 +154,11 @@ def test_the_preview_takes_the_spaces_own_pricing_and_works_out_the_month(
 def test_adding_a_tenant_with_a_space_makes_the_contract_account_and_a_draft_invoice(
     api: TestClient, priced: dict, files: LocalStorage, db_session: Session
 ) -> None:
+    quoted = api.post(f"{TENANTS}/assignment-quote", json=assignment(priced)).json()
     made = onboard(api, {"tenant": NEW, "assignment": assignment(priced)})
+    for part in ("invoice", "maintenance_invoice"):  # what was shown is what was made
+        for key in ("cgst", "sgst", "round_off", "total", "gst_treatment", "gst_rate"):
+            assert quoted[part][key] == made[part][key], (part, key)
     assert made["created_tenant"] is True and made["invoice_skipped"] is None
     tenant, contract, invoice = made["tenant"], made["contract"], made["invoice"]
     assert tenant["name"] == "Acme Pvt Ltd" and tenant["has_signature"] is False
@@ -170,7 +175,8 @@ def test_adding_a_tenant_with_a_space_makes_the_contract_account_and_a_draft_inv
     ]
     other = made["maintenance_invoice"]
     assert (invoice["purpose"], other["purpose"]) == ("LEASE", "MAINTENANCE")
-    assert (float(invoice["total"]), float(other["total"])) == (115_500, 9_900)
+    # The price adds 18% GST: 10,395 + 10,395 and 891 + 891.
+    assert (float(invoice["total"]), float(other["total"])) == (136_290, 11_682)
     assert other["status"] == "DRAFT" and other["reference"] != invoice["reference"]
     # The contract keeps the maintenance and the price's GST, for the months after.
     assert float(contract["maintenance_charge"]) == 9_900

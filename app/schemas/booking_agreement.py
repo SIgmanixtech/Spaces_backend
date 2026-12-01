@@ -14,7 +14,9 @@ class BookingDocumentRead(ReadSchema):
     reference: str
     booking_id: uuid.UUID
     agreement_type: str
-    status: str = Field(description="GENERATED, APPROVED, SIGNED or SUPERSEDED.")
+    status: str = Field(
+        description="GENERATED, APPROVED, SENT_FOR_SIGNATURE, SIGNED or SUPERSEDED."
+    )
     lifecycle: str = ""
     file_name: str
     size_bytes: int
@@ -23,6 +25,7 @@ class BookingDocumentRead(ReadSchema):
     notes: str | None
     uploaded_by: uuid.UUID | None
     approved_at: datetime | None
+    sent_at: datetime | None = None
     signed_at: datetime | None
     superseded_at: datetime | None
     signed_file_name: str | None
@@ -61,6 +64,7 @@ class BookingAgreementPlan(ReadSchema):
     """Whether the app can generate this booking's agreement, and what it needs."""
 
     template: BookingTemplateSummary | None
+    template_reason: str | None = Field(default=None, description="Why it was chosen.")
     problem: str | None = Field(description="What stops generation, in words; null when none.")
     missing: list[str] = Field(description="Details missing from the records (tenant, company).")
     custom_fields: list[BookingCustomField]
@@ -90,7 +94,7 @@ class CustomerBookingAgreement(ReadSchema):
 
     document_id: uuid.UUID
     reference: str
-    status: str = Field(description="APPROVED (ready for signing) or SIGNED.")
+    status: str = Field(description="APPROVED, SENT_FOR_SIGNATURE (both ready to sign) or SIGNED.")
     lifecycle: str
     generated_on: date
     signed_on: date | None

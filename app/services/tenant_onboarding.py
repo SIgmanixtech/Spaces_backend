@@ -70,8 +70,16 @@ from app.schemas.tenant_onboarding import (
 )
 from app.services.allocations import AllocationEngine, contract_period
 from app.services.base import log_activity, one_transaction, require
+from app.services.contracts import group_members
 from app.services.customer_rentals import add_months
-from app.services.invoice_drafts import LEASE, MAINTENANCE, Kind
+from app.services.invoice_drafts import (
+    LEASE,
+    MAINTENANCE,
+    Kind,
+    agreed_due_date,
+    charge_description,
+)
+from app.services.invoice_tax import contract_gst, invoice_totals
 from app.services.occupancy import business_today
 from app.services.pricing import PricingService, is_priceable
 from app.services.tenant_signature import SignatureUpload, delete_replaced, store_signature
@@ -79,8 +87,8 @@ from app.storage import ObjectStorage
 
 INITIAL_NOTE = "Initial invoice for contract {reference}: first month from the start date."
 NOT_INVOICED = (
-    "Tax and additional charges are shown above but not invoiced automatically: the invoice "
-    "has one Space Fee or Maintenance Fee line. Add other lines on the draft if they apply."
+    "GST is as on the price, and the contract records it. "
+    "Additional charges are not invoiced automatically: add them on the draft if they apply."
 )
 
 
@@ -233,6 +241,12 @@ class TenantOnboardingService:
         )
         where = f"{names}, {start:%d %b %Y} to {period_end:%d %b %Y}"
         rent = kind is LEASE
+        from app.services.contracts import agreed_gst
+
+        # The GST the contract will record from this price, so the preview is the draft.
+        treatment, rate = contract_gst(
+            TenantOccupancy(**agreed_gst(pricing.tax_treatment, pricing.tax_rate))
+        )
         lines = [
             InvoicePreviewLine(
                 category=kind.category,
@@ -240,12 +254,18 @@ class TenantOnboardingService:
                 amount=pricing.rent if rent else pricing.maintenance,
             )
         ]
+        totals = invoice_totals([line.amount for line in lines], treatment, rate)
         return InvoicePreview(
             period_start=start,
             period_end=period_end,
             currency=pricing.currency,
             lines=lines,
-            total=sum((line.amount for line in lines), Decimal(0)),
+            gst_treatment=treatment,
+            gst_rate=rate,
+            cgst=totals.cgst,
+            sgst=totals.sgst,
+            round_off=totals.round_off,
+            total=totals.total,
             note=NOT_INVOICED,
         )
 
@@ -462,14 +482,24 @@ class TenantOnboardingService:
                 "invoice_date": business_today(),
                 "period_start": preview.period_start,
                 "period_end": preview.period_end,
+                "due_date": agreed_due_date(preview.period_start, contract.payment_due_day),
                 "currency": preview.currency,
                 "notes": INITIAL_NOTE.format(reference=contract.reference),
             }
         )
+        members = group_members(self.session, contract)
         invoices.set_lines(
             draft.id,
             [
-                {"category": line.category, "description": line.description, "amount": line.amount}
+                {
+                    "category": line.category,
+                    "description": charge_description(
+                        self.session,
+                        LEASE if line.category == LEASE.category else MAINTENANCE,
+                        members,
+                    ),
+                    "amount": line.amount,
+                }
                 for line in preview.lines
             ],
         )

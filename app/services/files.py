@@ -28,12 +28,7 @@ from app.core.errors import (
     ServiceUnavailableError,
     UnsupportedMediaTypeError,
 )
-from app.models.agreement import (
-    ContractAddendum,
-    ContractDocument,
-    ContractSignedCopy,
-    ContractTemplate,
-)
+from app.db.base import Base
 from app.models.asset import Asset
 from app.models.building import Building
 from app.models.enums import FileKind
@@ -364,23 +359,20 @@ class FileService:
         self._discard(path)
 
     def purge_orphans(self, *, min_age_seconds: int = 3600, dry_run: bool = True) -> list[str]:
-        """Stored objects no ``files`` row refers to: left by a failed delete, or by an
+        """Stored objects that no record refers to: left by a failed delete, or by an
         upload whose metadata was never saved. Young objects are skipped, since an
         upload stores its bytes just before its row. Returns the paths found (and
         removed, unless dry_run)."""
-        known = set(
-            self.session.scalars(
-                select(StoredFile.object_path).where(StoredFile.bucket == self.storage.bucket)
-            )
-        )
-        # Contract templates, generated agreements and signed copies (Phase 4B) live in
-        # the same bucket.
-        for model in (ContractTemplate, ContractDocument, ContractSignedCopy, ContractAddendum):
-            known.update(
-                self.session.scalars(
-                    select(model.object_path).where(model.bucket == self.storage.bucket)
-                )
-            )
+        # Every column that stores a path, in every table. A list of tables kept by hand
+        # missed booking agreements, their signed copies and tenants' signatures, which
+        # this would have removed (1 Dec 2026).
+        known: set[str] = set()
+        for table in Base.metadata.sorted_tables:
+            for column in table.columns:
+                if column.name.endswith("_path"):
+                    known.update(
+                        self.session.scalars(select(column).where(column.is_not(None)).distinct())
+                    )
         cutoff = time.time() - min_age_seconds
         orphans = [
             obj.path

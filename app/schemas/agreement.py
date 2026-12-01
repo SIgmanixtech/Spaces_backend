@@ -8,6 +8,7 @@ from app.models.enums import (
     ContractCategory,
     ContractType,
     DocumentStatus,
+    SpaceType,
     TemplateStatus,
     TemplateType,
 )
@@ -21,6 +22,9 @@ class TemplateRead(ReadSchema):
         default=None, description="Null: used for any category without its own template."
     )
     property_id: uuid.UUID | None = Field(description="Null: the default for every property.")
+    space_types: list[SpaceType] = Field(
+        default_factory=list, description="The space types it is for. Empty: any type."
+    )
     name: str
     version: int
     status: TemplateStatus
@@ -59,8 +63,22 @@ class AgreementField(ReadSchema):
     suggested: str | None = Field(description="From the customer's record, until they save.")
 
 
+class DocumentBlock(ReadSchema):
+    kind: Literal["text", "table"]
+    text: str = ""
+    rows: list[list[str]] = Field(default_factory=list)
+
+
+class DocumentPreview(ReadSchema):
+    """A document's words in reading order. Layout, numbering, pictures and text boxes are
+    seen in the Word file."""
+
+    blocks: list[DocumentBlock]
+
+
 class DocumentRead(ReadSchema):
     id: uuid.UUID
+    reference: str = Field(description="The document's own reference, e.g. AG-2026-000001.")
     status: DocumentStatus
     file_name: str
     contract_type: ContractType
@@ -159,6 +177,11 @@ class SignedCopyRead(ReadSchema):
 
 
 class AdminDocumentRead(DocumentRead):
+    generated_by_name: str | None = Field(
+        default=None, description="Name or email. Null: not recorded, or the user was removed."
+    )
+    approved_by_name: str | None = None
+    sent_by_name: str | None = None
     values: dict[str, object] = Field(
         default_factory=dict,
         description="Every value the document was made with (a snapshot; later record "
@@ -179,6 +202,7 @@ class CompanySummary(ReadSchema):
 
 class AdminAgreementRead(AgreementRead):
     documents: list[AdminDocumentRead]  # type: ignore[assignment]
+    template_reason: str | None = Field(description="Why this template was chosen.")
     lifecycle: str = Field(description="Draft, Generated, Ready for signing, ... (labels).")
     custom_fields: list[CustomFieldValue]
     other_charges: str | None

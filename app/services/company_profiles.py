@@ -15,8 +15,17 @@ from app.core.errors import BadRequestError, NotFoundError
 from app.models.company import CompanyProfile
 from app.models.property import Property
 from app.models.user import AppUser
-from app.schemas.company import CompanyProfileRead, ProfileProperty
+from app.schemas.company import CompanyProfileRead, InvoiceNumbers, ProfileProperty
 from app.services.base import commit, flush, log_activity
+from app.services.invoice_tax import (
+    financial_year,
+    next_number,
+    number_text,
+    set_next_number,
+)
+from app.services.occupancy import business_today
+from app.services.tenant_signature import LINK_SECONDS, SIGNATURE_TYPES, check_signature
+from app.storage import ObjectStorage
 
 FIELD_NAMES = {
     "legal_name": "legal name",
@@ -36,6 +45,8 @@ FIELD_NAMES = {
     "bank_ifsc": "IFSC",
     "bank_branch": "bank branch",
     "upi_id": "UPI ID",
+    "lease_sac_code": "lease SAC code",
+    "maintenance_sac_code": "maintenance SAC code",
 }
 
 
@@ -76,6 +87,8 @@ class CompanyProfileService:
             CompanyProfileRead(
                 **{k: getattr(p, k) for k in (*FIELD_NAMES, "id", "created_at", "updated_at")},
                 properties=owned[p.id],
+                has_signature=p.signature_path is not None,
+                invoice_numbers=self._numbers(p),
             )
             for p in profiles
         ]
@@ -116,6 +129,86 @@ class CompanyProfileService:
             )
         commit(self.session)
         return self.get(profile.id)
+
+    # --- tax invoices (migration 0032) -------------------------------------------------------
+
+    def _numbers(self, profile: CompanyProfile) -> InvoiceNumbers | None:
+        if not profile.gstin:
+            return None
+        year = financial_year(business_today())
+        number = next_number(self.session, profile.gstin, year)
+        return InvoiceNumbers(
+            financial_year=year,
+            next_number=number,
+            next_invoice=number_text(year, number) if number else None,
+        )
+
+    def set_next_number(self, profile_id: uuid.UUID, number: int) -> CompanyProfileRead:
+        """The next tax invoice number of this financial year, for the profile's GSTIN
+        (shared by every profile with it)."""
+        profile = self._get(profile_id)
+        if not profile.gstin:
+            raise BadRequestError("Add the GSTIN first: each GSTIN has its own invoice numbers.")
+        year = financial_year(business_today())
+        set_next_number(self.session, profile.gstin, year, number)
+        self._log(
+            "updated",
+            profile,
+            f'Company profile "{profile.legal_name}": the next invoice number is '
+            f"{number_text(year, number)}.",
+        )
+        commit(self.session)
+        return self.get(profile.id)
+
+    def set_signature(
+        self, profile_id: uuid.UUID, data: bytes, storage: ObjectStorage
+    ) -> CompanyProfileRead:
+        """The signature printed on invoices issued from now on. The image before it is not
+        deleted: invoices already issued keep printing it."""
+        upload = check_signature(data)
+        profile = self._get(profile_id)
+        path = (
+            f"company-profiles/{profile.id}/signature-{uuid.uuid4().hex}"
+            f".{SIGNATURE_TYPES[upload.content_type]}"
+        )
+        storage.put(path, upload.data, upload.content_type)
+        try:
+            replaced = profile.signature_path is not None
+            profile.signature_path = path
+            profile.updated_by = self.actor.id
+            self._log(
+                "signature_replaced" if replaced else "signature_added",
+                profile,
+                f'Company profile "{profile.legal_name}": invoice signature '
+                f"{'replaced' if replaced else 'added'}. Invoices already issued are unchanged.",
+            )
+            commit(self.session)
+        except BaseException:
+            self.session.rollback()
+            storage.delete(path)
+            raise
+        return self.get(profile.id)
+
+    def remove_signature(self, profile_id: uuid.UUID) -> CompanyProfileRead:
+        profile = self._get(profile_id)
+        if profile.signature_path is None:
+            raise NotFoundError("This profile has no signature image.")
+        profile.signature_path = None
+        profile.updated_by = self.actor.id
+        self._log(
+            "signature_removed",
+            profile,
+            f'Company profile "{profile.legal_name}": invoice signature removed. Invoices '
+            "already issued are unchanged.",
+        )
+        commit(self.session)
+        return self.get(profile.id)
+
+    def signature_link(self, profile_id: uuid.UUID, storage: ObjectStorage) -> str:
+        profile = self._get(profile_id)
+        if profile.signature_path is None:
+            raise NotFoundError("This profile has no signature image.")
+        return storage.signed_url(profile.signature_path, LINK_SECONDS).url
 
     def set_properties(
         self, profile_id: uuid.UUID, property_ids: list[uuid.UUID]

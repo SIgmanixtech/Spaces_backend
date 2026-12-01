@@ -1,7 +1,8 @@
 """Automatic invoice drafts (owner request of 1 Dec 2026, migration 0028).
 
 Nothing here issues an invoice: an admin checks every draft and issues it. No amount is
-invented, and no GST is calculated (D6 stays open); a draft's notes say what to check.
+invented; a draft's notes say what to check. A contract's drafts take the GST recorded on
+the contract (invoice_tax.py), never any other.
 
 Monthly, for each ACTIVE contract and the billing period that includes today: one draft for
 the lease and, when the contract has a maintenance charge, another for maintenance (owner
@@ -29,6 +30,7 @@ A draft opens the tenant's account when there is none yet.
 from __future__ import annotations
 
 import logging
+import re
 import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -49,6 +51,7 @@ from app.models.enums import (
     BookingStatus,
     ChargeCategory,
     ContractStatus,
+    ContractType,
     InvoiceStatus,
     TaxTreatment,
 )
@@ -59,6 +62,7 @@ from app.models.user import AppUser
 from app.schemas.invoice import MonthlyDraftsResult, SkippedContract
 from app.services.base import commit, flush, log_activity
 from app.services.customer_rentals import add_months
+from app.services.invoice_tax import contract_gst, has_gst
 from app.services.occupancy import business_today
 
 logger = logging.getLogger("app.invoices")
@@ -263,6 +267,53 @@ class Kind:
 
 LEASE = Kind("MONTHLY", ChargeCategory.SPACE_FEE, "Space Fee")
 MAINTENANCE = Kind("MAINT", ChargeCategory.MAINTENANCE_FEE, "Maintenance Fee")
+
+
+def describe(kind: Kind, contract_type: str | None, space_types: Sequence[str]) -> str:
+    """As on the owner's samples: "Lease Services - Private Office", "Maintenance Charges"."""
+    if kind is MAINTENANCE:
+        return "Maintenance Charges"
+    coworking = contract_type == ContractType.COWORKING_LICENCE
+    names = dict.fromkeys(t.replace("_", " ").title() for t in space_types)
+    return " - ".join(
+        ["Coworking Services" if coworking else "Lease Services", *filter(None, [", ".join(names)])]
+    )
+
+
+def charge_description(session: Session, kind: Kind, members: Sequence[TenantOccupancy]) -> str:
+    """The wording on this contract's last issued invoice for the same fee, so a change made
+    once is kept. Wording with a number in it (a date, a reference) is never reused."""
+    previous = session.scalars(
+        select(InvoiceLine.description)
+        .join(Invoice, Invoice.id == InvoiceLine.invoice_id)
+        .where(
+            Invoice.contract_id.in_([m.id for m in members]),
+            Invoice.status == InvoiceStatus.ISSUED,
+            InvoiceLine.category == kind.category.value,
+        )
+        .order_by(Invoice.issued_at.desc(), InvoiceLine.sort_order)
+        .limit(1)
+    ).first()
+    if previous and not re.search(r"[0-9]", previous):
+        return previous
+    spaces = session.execute(
+        select(Space.space_type, Space.contract_type)
+        .where(Space.id.in_({m.space_id for m in members if m.space_id}))
+        .order_by(Space.name)
+    ).all()
+    own = next((m.contract_type for m in members if m.contract_type), None)
+    of_space = next((t for _, t in spaces if t), None)
+    return describe(kind, own or of_space, [t for t, _ in spaces])
+
+
+def agreed_due_date(start: date, due_day: int | None) -> date | None:
+    """The contract's payment day in this period, unless it has already passed."""
+    if due_day is None:
+        return None
+    due = start.replace(day=due_day)
+    if due < start:
+        due = add_months(due, 1)
+    return due if due >= business_today() else None
 
 
 def contract_month(anchor: date, on: date, months: int = 1) -> tuple[date, date]:
@@ -489,10 +540,10 @@ class MonthlyDrafts:
         )
         lines: list[Line] = []
         if whole:
-            seats = f" ({len(members)} spaces)" if len(members) > 1 else ""
-            what = f"{kind.label}, contract {first.reference}{seats}, {dates}{times}"
+            what = charge_description(self.session, kind, members)
             lines.append((kind.category, what, amount))
-            notes.append(f"The amount is the contract's agreed amount for {dates}{times}.")
+            seats = f", {len(members)} spaces together" if len(members) > 1 else ""
+            notes.append(f"The amount is the contract's agreed amount for {dates}{times}{seats}.")
         else:
             period = "month" if months == 1 else f"{months}-month period"
             notes.append(
@@ -513,21 +564,16 @@ class MonthlyDrafts:
                     "the contract has no maintenance charge. Add one, or add the suggestion if "
                     "it applies."
                 )
-        if first.gst_treatment == TaxTreatment.ADDITIONAL:
-            notes.append(f"The contract adds {first.gst_rate}% GST. It is NOT on this draft.")
-        elif first.gst_treatment == TaxTreatment.INCLUDED:
-            notes.append(f"By the contract, the price includes {first.gst_rate}% GST.")
-        elif first.gst_treatment is None:
-            notes.append("The contract does not say whether GST applies.")
+        treatment, rate = contract_gst(first)
+        if has_gst(treatment):
+            how = "includes" if treatment == TaxTreatment.INCLUDED else "adds"
+            notes.append(f"As on the contract, this {how} {rate}% GST, shown as CGST and SGST.")
+        elif treatment is None:
+            notes.append("The contract does not say whether GST applies, so there is none here.")
         today = business_today()
-        due = None
-        if first.payment_due_day is not None:
-            due = start.replace(day=first.payment_due_day)
-            if due < start:
-                due = add_months(due, 1)
-            if due < today:
-                due = None
-                notes.append("This period's agreed due date has passed. Enter a due date.")
+        due = agreed_due_date(start, first.payment_due_day)
+        if first.payment_due_day is not None and due is None:
+            notes.append("This period's agreed due date has passed. Enter a due date.")
         invoice = Invoice(
             account_id=account_id,
             contract_id=first.id,
@@ -537,6 +583,8 @@ class MonthlyDrafts:
             period_start=start,
             period_end=end,
             currency=first.currency,
+            gst_treatment=treatment,
+            gst_rate=rate,
             notes=" ".join(notes),
         )
         _add(

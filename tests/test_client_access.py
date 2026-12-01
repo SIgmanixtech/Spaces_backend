@@ -100,7 +100,9 @@ def contract_for(api: TestClient, tenant: dict, hub: dict) -> dict:
 def agreement(api: TestClient, contract: dict, *, up_to: str) -> None:
     """Generate the agreement and move it forward up to the given step. "sign" uploads
     the signed copy (the plain sign step was retired in Phase 4B)."""
-    template = upload(api, make_docx(["LEASE {{ contract.reference }}", "{{ lease.premises }}"]))
+    # Its own text each time: an exact copy of a template is refused (1 Dec 2026).
+    lines = ["LEASE {{ contract.reference }}", "{{ lease.premises }}", str(uuid.uuid4())]
+    template = upload(api, make_docx(lines))
     api.post(f"{ADMIN}/contract-templates/{template['id']}/approve")
     made = api.post(f"{ADMIN}/contracts/{contract['id']}/agreement/documents")
     assert made.status_code == 201, made.text

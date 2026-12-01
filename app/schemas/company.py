@@ -27,7 +27,10 @@ PROFILE_TEXT = (
     "bank_ifsc",
     "bank_branch",
     "upi_id",
+    "lease_sac_code",
+    "maintenance_sac_code",
 )
+SAC_PATTERN = r"^[0-9]{6}$"
 
 
 class _Tidy(InputSchema):
@@ -65,6 +68,8 @@ class CompanyProfileCreate(_Tidy):
     upi_id: str | None = Field(
         default=None, max_length=100, pattern=r"^[A-Za-z0-9._-]{2,}@[A-Za-z0-9.-]{2,}$"
     )
+    lease_sac_code: str | None = Field(default=None, pattern=SAC_PATTERN)
+    maintenance_sac_code: str | None = Field(default=None, pattern=SAC_PATTERN)
 
 
 class CompanyProfileUpdate(_Tidy, UpdateSchema):
@@ -89,6 +94,22 @@ class CompanyProfileUpdate(_Tidy, UpdateSchema):
     upi_id: str | None = Field(
         default=None, max_length=100, pattern=r"^[A-Za-z0-9._-]{2,}@[A-Za-z0-9.-]{2,}$"
     )
+    lease_sac_code: str | None = Field(default=None, pattern=SAC_PATTERN)
+    maintenance_sac_code: str | None = Field(default=None, pattern=SAC_PATTERN)
+
+
+class InvoiceNumbers(ReadSchema):
+    """This financial year's tax invoice numbers of the profile's GSTIN."""
+
+    financial_year: str = Field(description="April to March, e.g. 26-27.")
+    next_number: int | None = Field(
+        description="Null until it is entered: tax invoices cannot be issued before then."
+    )
+    next_invoice: str | None = Field(description="As printed, e.g. INV 26-27-065.")
+
+
+class NextInvoiceNumber(InputSchema):
+    next_number: int = Field(ge=1, le=99999)
 
 
 class ProfileProperty(ReadSchema):
@@ -116,6 +137,10 @@ class CompanyProfileRead(ReadSchema):
     bank_ifsc: str | None = None
     bank_branch: str | None = None
     upi_id: str | None = None
+    lease_sac_code: str | None = None
+    maintenance_sac_code: str | None = None
+    has_signature: bool = False
+    invoice_numbers: InvoiceNumbers | None = Field(default=None, description="Null: no GSTIN.")
     properties: list[ProfileProperty]
     created_at: datetime
     updated_at: datetime

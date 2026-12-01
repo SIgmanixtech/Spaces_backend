@@ -6,8 +6,8 @@ Rules this module keeps:
 * A contract's type (SPACE_LEASE or COWORKING_LICENCE) comes from the contract itself or,
   when unset there, from its space. Both are set by an administrator. If neither is set,
   or they disagree, nothing is generated and the reason is reported.
-* Only an ACTIVE (approved) template of exactly that type is used: the property's own,
-  else the default for every property. A template can be approved only when every
+* Only an ACTIVE (approved) template of exactly that type, for the contract's kind of
+  space, is used (``pick_template``). A template can be approved only when every
   placeholder in it is one this module knows for its type.
 * Every value put into a document comes from the database (contract, property, space,
   booking, prices) or from details the customer saved and this module validated. A
@@ -17,7 +17,10 @@ Rules this module keeps:
   the same inputs return the same document. Bytes are stored before the row is written,
   and removed again if the row cannot be saved, so a failure never looks like success.
 * Documents are GENERATED, then APPROVED, SENT_FOR_SIGNATURE and SIGNED only by explicit
-  administrator actions. A signed agreement is never replaced.
+  administrator actions. A signed agreement is never replaced: every step that changes a
+  contract's documents takes the same lock first, and a several-seat contract has one
+  signed agreement for all its seats.
+* A preview uses the same template and values, and stores nothing.
 """
 
 from __future__ import annotations
@@ -32,13 +35,18 @@ import zipfile
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from decimal import Decimal
-from typing import Any
+from typing import Any, NoReturn
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.core.errors import BadRequestError, ConflictError, NotFoundError
-from app.models.agreement import ContractDocument, ContractSignedCopy, ContractTemplate
+from app.models.agreement import (
+    ContractDocument,
+    ContractSignedCopy,
+    ContractTemplate,
+    agreement_reference_seq,
+)
 from app.models.booking import Booking
 from app.models.building import Building, Floor
 from app.models.company import CompanyProfile
@@ -48,6 +56,7 @@ from app.models.enums import (
     ContractStatus,
     ContractType,
     DocumentStatus,
+    SpaceType,
     TemplateStatus,
     TemplateType,
 )
@@ -61,6 +70,7 @@ from app.services.booking_terms import BOOKING_PLACEHOLDERS
 from app.services.contracts import group_members
 from app.services.coworking_terms import COWORKING_PLACEHOLDERS
 from app.services.coworking_terms import OPTIONAL as COWORKING_OPTIONAL
+from app.services.document_text import document_blocks
 from app.services.occupancy import business_today
 from app.services.property_address import full_address
 from app.storage import ObjectStorage, StorageError
@@ -169,6 +179,7 @@ COMMON_PLACEHOLDERS = {
     "pricing.deposit": "Security deposit",
     "pricing.currency": "Currency",
     "document.generated_on": "Date generated",
+    "document.reference": "The document's own unique reference",
     # Phase 4B
     "pricing.amount_words": "Approved monthly amount in words",
     "pricing.deposit_words": "Security deposit in words",
@@ -242,6 +253,99 @@ TYPE_PLACEHOLDERS = {
         **COWORKING_PLACEHOLDERS,
     },
 }
+
+
+# Printed in a preview where the stored document has its own reference.
+PREVIEW_REFERENCE = "PREVIEW"
+
+
+def clean_space_types(values: list[str]) -> list[str]:
+    """The space types a template is for, sorted; empty: any type."""
+    allowed = {t.value for t in SpaceType} - {SpaceType.NON_RENTABLE.value}
+    wrong = sorted(set(values) - allowed)
+    if wrong:
+        raise BadRequestError(f"Not a space type a template can be for: {', '.join(wrong)}.")
+    return sorted(set(values))
+
+
+def pick_template(
+    templates: list[ContractTemplate],
+    *,
+    property_id: uuid.UUID,
+    category: str | None,
+    space_types: set[str],
+) -> ContractTemplate | None:
+    """The template that applies, from ACTIVE templates of one type (D9.2, D8.6). One made
+    for other space types never applies. Its own category comes before no category, then
+    the property's own before the default, then its space type before any type."""
+    applies = [
+        t
+        for t in templates
+        if t.category in (category, None)
+        and t.property_id in (property_id, None)
+        and (not t.space_types or (space_types and space_types <= set(t.space_types)))
+    ]
+    return min(
+        applies,
+        key=lambda t: (t.category != category, t.property_id is None, not t.space_types),
+        default=None,
+    )
+
+
+def template_reason(template: ContractTemplate) -> str:
+    """Why this template was chosen, in words."""
+    category = (
+        f"for {CATEGORY_LABEL[template.category]} contracts"
+        if template.category
+        else "for any category"
+    )
+    parts = [] if template.contract_type == TemplateType.BOOKING_AGREEMENT else [category]
+    parts.append("for this property" if template.property_id else "for every property")
+    parts.append("for this type of space" if template.space_types else "for any type of space")
+    return ", ".join(parts).capitalize() + "."
+
+
+def check_stored(storage: ObjectStorage, path: str, sha256: str, what: str) -> bytes:
+    """A stored file, only when it is still exactly the file that was recorded."""
+    try:
+        data = storage.get(path)
+    except StorageError as exc:
+        raise ConflictError(f"The {what} file could not be read. Try again later.") from exc
+    if hashlib.sha256(data).hexdigest() != sha256:
+        raise ConflictError(
+            f"The stored {what} file is not the one that was recorded, so it is not used. "
+            "Contact support."
+        )
+    return data
+
+
+def fill_template(
+    storage: ObjectStorage, template: ContractTemplate, context: dict[str, Any]
+) -> bytes:
+    from docxtpl import DocxTemplate
+    from jinja2 import Environment, StrictUndefined
+
+    source = check_stored(storage, template.object_path, template.sha256, "template")
+    try:
+        rendered = DocxTemplate(io.BytesIO(source))
+        rendered.render(context, Environment(undefined=StrictUndefined), autoescape=True)
+        out = io.BytesIO()
+        rendered.save(out)
+    except Exception as exc:  # the template is checked on approval; anything else is a fault
+        raise ConflictError(
+            "The agreement could not be generated from the template. The property team "
+            "has to check the template."
+        ) from exc
+    return out.getvalue()
+
+
+def missing_details(missing: list[str]) -> NoReturn:
+    raise BadRequestError(
+        "These details are needed before the agreement can be generated: "
+        + ", ".join(missing)
+        + ".",
+        errors=[{"field": m, "message": "Required"} for m in missing],
+    )
 
 
 def _same_category(category: str | None):  # noqa: ANN202
@@ -479,7 +583,9 @@ class AgreementService:
         notes: str | None,
         custom_fields: list[dict[str, Any]] | None = None,
         category: ContractCategory | None = None,
+        space_types: list[str] | None = None,
     ) -> ContractTemplate:
+        kinds = clean_space_types(space_types or [])
         if contract_type == TemplateType.BOOKING_AGREEMENT and (category or required_fields):
             raise BadRequestError(
                 "A booking agreement template has no category and asks for no customer "
@@ -501,20 +607,36 @@ class AgreementService:
             if property_id
             else ContractTemplate.property_id.is_(None)
         )
-        version = (
-            self.session.scalar(
-                select(func.max(ContractTemplate.version)).where(
-                    ContractTemplate.contract_type == contract_type,
-                    _same_category(category),
-                    scope,
-                )
+        same_scope = (
+            ContractTemplate.contract_type == contract_type,
+            _same_category(category),
+            ContractTemplate.space_types == kinds,
+            scope,
+        )
+        self._lock_templates()
+        sha256 = hashlib.sha256(data).hexdigest()
+        # The same file may come with other fields (an approved template's are fixed), or
+        # bring back a retired one. An exact copy of one in use or waiting adds nothing.
+        for same in self.session.scalars(
+            select(ContractTemplate).where(
+                *same_scope,
+                ContractTemplate.sha256 == sha256,
+                ContractTemplate.status != TemplateStatus.RETIRED,
             )
-            or 0
+        ):
+            if same.custom_fields == custom and set(same.required_fields) == set(fields):
+                raise ConflictError(
+                    f'This template is already here: "{same.name}" v{same.version} '
+                    f"({same.status.lower()}), with the same file and fields."
+                )
+        version = (
+            self.session.scalar(select(func.max(ContractTemplate.version)).where(*same_scope)) or 0
         ) + 1
         template = ContractTemplate(
             id=uuid.uuid4(),
             contract_type=contract_type,
             category=category,
+            space_types=kinds,
             property_id=property_id,
             name=name.strip(),
             version=version,
@@ -522,7 +644,7 @@ class AgreementService:
             bucket=self._storage().bucket,
             original_name=(original_name or "template.docx")[-255:],
             size_bytes=len(data),
-            sha256=hashlib.sha256(data).hexdigest(),
+            sha256=sha256,
             placeholders=placeholders,
             required_fields=fields,
             notes=notes,
@@ -550,8 +672,11 @@ class AgreementService:
 
     def approve_template(self, template_id: uuid.UUID) -> ContractTemplate:
         """Approve a DRAFT and make it the ACTIVE template for its type and scope; the
-        previously active one is retired (it stays, with every document made from it)."""
-        template = self._template(template_id)
+        previously active one is retired (it stays, with every document made from it).
+        Space types may not overlap another active template of the same scope, so exactly
+        one template can apply."""
+        self._lock_templates()
+        template = self._template(template_id, refresh=True)
         if template.status != TemplateStatus.DRAFT:
             raise ConflictError(f"A {template.status.lower()} template cannot be approved.")
         unknown = unknown_placeholders(
@@ -569,16 +694,30 @@ class AgreementService:
             if template.property_id
             else ContractTemplate.property_id.is_(None)
         )
-        for current in self.session.scalars(
-            select(ContractTemplate).where(
-                ContractTemplate.contract_type == template.contract_type,
-                _same_category(template.category),
-                ContractTemplate.status == TemplateStatus.ACTIVE,
-                scope,
+        active = list(
+            self.session.scalars(
+                select(ContractTemplate)
+                .where(
+                    ContractTemplate.contract_type == template.contract_type,
+                    _same_category(template.category),
+                    ContractTemplate.status == TemplateStatus.ACTIVE,
+                    scope,
+                )
+                .execution_options(populate_existing=True)
             )
-        ):
-            current.status = TemplateStatus.RETIRED
-            current.retired_at = now
+        )
+        for current in active:
+            both = set(current.space_types) & set(template.space_types)
+            if both and current.space_types != template.space_types:
+                raise ConflictError(
+                    f'"{current.name}" v{current.version} is already active for '
+                    + ", ".join(t.replace("_", " ").lower() for t in sorted(both))
+                    + ". Retire it first, or upload this template for other space types."
+                )
+        for current in active:
+            if current.space_types == template.space_types:
+                current.status = TemplateStatus.RETIRED
+                current.retired_at = now
         flush(self.session)
         template.status = TemplateStatus.ACTIVE
         template.approved_by = self.actor.id if self.actor else None
@@ -598,7 +737,8 @@ class AgreementService:
     ) -> ContractTemplate:
         """A draft's own fields (Phase 4B). An approved template's fields are fixed, so
         documents already made from it stay explainable; upload a new version instead."""
-        template = self._template(template_id)
+        self._lock_templates()
+        template = self._template(template_id, refresh=True)
         if template.status != TemplateStatus.DRAFT:
             raise ConflictError(
                 "Only a draft template's custom fields can change. Upload a new version."
@@ -616,7 +756,8 @@ class AgreementService:
         return template
 
     def retire_template(self, template_id: uuid.UUID) -> ContractTemplate:
-        template = self._template(template_id)
+        self._lock_templates()
+        template = self._template(template_id, refresh=True)
         if template.status == TemplateStatus.RETIRED:
             raise ConflictError("The template is already retired.")
         if template.status == TemplateStatus.DRAFT:
@@ -681,26 +822,22 @@ class AgreementService:
         contract_type: ContractType,
         property_id: uuid.UUID,
         category: str | None = None,
+        space_types: set[str] | None = None,
     ) -> ContractTemplate | None:
-        """D9.2: by category and agreement type, the property's own template before the
-        default; then a template without a category (made before categories, D8.6)."""
-        categories = [category, None] if category else [None]
-        for wanted in categories:
-            for scope in (
-                ContractTemplate.property_id == property_id,
-                ContractTemplate.property_id.is_(None),
-            ):
-                found = self.session.scalar(
-                    select(ContractTemplate).where(
-                        ContractTemplate.contract_type == contract_type,
-                        _same_category(wanted),
-                        ContractTemplate.status == TemplateStatus.ACTIVE,
-                        scope,
-                    )
-                )
-                if found is not None:
-                    return found
-        return None
+        return pick_template(
+            self.templates(contract_type, TemplateStatus.ACTIVE),  # type: ignore[arg-type]
+            property_id=property_id,
+            category=category,
+            space_types=space_types or set(),
+        )
+
+    def space_types(self, contract: TenantOccupancy) -> set[str]:
+        """The types of every space the agreement covers (a several-seat contract: all of
+        them). Empty for a whole property, which only a template for any type fits."""
+        ids = {m.space_id for m in group_members(self.session, contract)}
+        if None in ids:
+            return set()
+        return set(self.session.scalars(select(Space.space_type).where(Space.id.in_(ids))))
 
     def plan(self, contract: TenantOccupancy, *, admin: bool = False) -> dict[str, Any]:
         """Where the agreement for a contract stands: type, template, fields, problems.
@@ -710,7 +847,12 @@ class AgreementService:
         (admin=False) still need an approved (ACTIVE) contract, as before."""
         decision = self.decide_type(contract)
         template = (
-            self.select_template(decision.contract_type, contract.property_id, contract.category)
+            self.select_template(
+                decision.contract_type,
+                contract.property_id,
+                contract.category,
+                self.space_types(contract),
+            )
             if decision.contract_type
             else None
         )
@@ -723,9 +865,29 @@ class AgreementService:
             if missing:
                 problem = "Before the agreement is made, record: " + ", ".join(missing) + "."
         if problem is None and template is None:
+            label = TYPE_LABEL[decision.contract_type].lower()
+            others = self.templates(decision.contract_type, TemplateStatus.ACTIVE)  # type: ignore[arg-type]
             problem = (
-                f"No approved {TYPE_LABEL[decision.contract_type].lower()} template is active "
+                f"No approved {label} template is for this contract's property, category and "
+                "type of space. The property team must upload and approve one."
+                if others
+                else f"No approved {label} template is active "
                 "yet. The property team must upload and approve one."
+            )
+        if (
+            problem is None
+            and contract.group_id
+            and self._signed(contract)
+            and not any(d.status == DocumentStatus.SIGNED for d in self._documents(contract.id))
+        ):
+            problem = (
+                "The agreement signed for another seat of this contract covers this seat too; "
+                "a new one is not generated."
+            )
+        if problem is None and not admin and self._in_signing(contract):
+            problem = (
+                "The property team has approved your agreement, so it is no longer generated "
+                "again here. Ask them for any change."
             )
         saved = contract.customer_details or {}
         suggested = self._suggestions(contract)
@@ -760,6 +922,7 @@ class AgreementService:
             else None,
             "type_source": decision.source,
             "template": template,
+            "template_reason": template_reason(template) if template else None,
             "fields": fields,
             "missing": missing,
             "problem": problem,
@@ -810,21 +973,9 @@ class AgreementService:
 
     def generate(self, contract: TenantOccupancy, *, admin: bool = False) -> ContractDocument:
         """Fill the template; never approves or activates the contract, holds no space."""
-        plan = self.plan(contract, admin=admin)
-        if plan["problem"]:
-            raise ConflictError(plan["problem"])
-        template: ContractTemplate = plan["template"]
-        values, missing = self._values(contract, template)
-        if missing:
-            raise BadRequestError(
-                "These details are needed before the agreement can be generated: "
-                + ", ".join(missing)
-                + ".",
-                errors=[{"field": m, "message": "Required"} for m in missing],
-            )
-        documents = self._documents(contract.id)
-        if any(d.status == DocumentStatus.SIGNED for d in documents):
-            raise ConflictError("This agreement is already signed; a new one is not generated.")
+        self._lock_agreement(contract)
+        template, values = self._ready(contract, admin=admin)
+        documents = self._documents(contract.id, refresh=True)
         input_hash = hashlib.sha256(
             json.dumps(
                 {"template": str(template.id), "values": values}, sort_keys=True, default=str
@@ -834,27 +985,16 @@ class AgreementService:
             if document.input_hash == input_hash and document.status != DocumentStatus.SUPERSEDED:
                 return document  # same inputs: the same document, nothing new is made
 
-        from docxtpl import DocxTemplate
-        from jinja2 import Environment, StrictUndefined
-
+        number = self.session.scalar(select(agreement_reference_seq.next_value()))
+        reference = f"AG-{business_today().year}-{number:06d}"
+        # After the hash, so the new reference alone never makes a new document.
+        if "document.reference" in values:
+            values["document.reference"] = reference
         storage = self._storage()
-        try:
-            source = storage.get(template.object_path)
-        except StorageError as exc:
-            raise ConflictError("The template file could not be read. Try again later.") from exc
-        try:
-            rendered = DocxTemplate(io.BytesIO(source))
-            rendered.render(_nest(values), Environment(undefined=StrictUndefined), autoescape=True)
-            out = io.BytesIO()
-            rendered.save(out)
-        except Exception as exc:  # the template is checked on approval; anything else is a fault
-            raise ConflictError(
-                "The agreement could not be generated from the template. The property team "
-                "has to check the template."
-            ) from exc
-        data = out.getvalue()
+        data = fill_template(storage, template, _nest(values))
         document = ContractDocument(
             id=uuid.uuid4(),
+            reference=reference,
             contract_id=contract.id,
             template_id=template.id,
             template_version=template.version,
@@ -887,7 +1027,8 @@ class AgreementService:
                 "contract_documents",
                 document.id,
                 contract.property_id,
-                f"Agreement for {contract.reference} generated from template v{template.version}.",
+                f"Agreement {reference} for {contract.reference} generated from template "
+                f'"{template.name}" v{template.version}.',
             )
             commit(self.session)
         except BaseException:
@@ -896,11 +1037,35 @@ class AgreementService:
             raise
         return document
 
+    def preview(self, contract: TenantOccupancy) -> list[dict[str, Any]]:
+        """The text a new agreement would have now (administrators). Uses the same checks,
+        template and values as generating; stores nothing and uses no reference."""
+        template, values = self._ready(contract, admin=True)
+        return document_blocks(fill_template(self._storage(), template, _nest(values)))
+
+    def document_preview(self, document: ContractDocument) -> list[dict[str, Any]]:
+        """The text of a stored document, from its unchanged file."""
+        return document_blocks(
+            check_stored(self._storage(), document.object_path, document.sha256, "agreement")
+        )
+
+    def _ready(
+        self, contract: TenantOccupancy, *, admin: bool
+    ) -> tuple[ContractTemplate, dict[str, Any]]:
+        """The template and values for a new document, or why there cannot be one."""
+        if self._signed(contract):
+            raise ConflictError("This agreement is already signed; a new one is not generated.")
+        plan = self.plan(contract, admin=admin)
+        if plan["problem"]:
+            raise ConflictError(plan["problem"])
+        values, missing = self._values(contract, plan["template"])
+        if missing:
+            missing_details(missing)
+        return plan["template"], values
+
     def advance(self, document_id: uuid.UUID, to: DocumentStatus) -> ContractDocument:
         """An administrator moves a document one step: approve, send, or record signing."""
-        document = self.session.get(ContractDocument, document_id)
-        if document is None:
-            raise NotFoundError("Document not found.")
+        document = self._locked_document(document_id)
         if to == DocumentStatus.SIGNED:
             # Phase 4B: a signature is recorded only with its evidence.
             raise ConflictError(
@@ -910,7 +1075,6 @@ class AgreementService:
         allowed = {
             DocumentStatus.APPROVED: DocumentStatus.GENERATED,
             DocumentStatus.SENT_FOR_SIGNATURE: DocumentStatus.APPROVED,
-            DocumentStatus.SIGNED: DocumentStatus.SENT_FOR_SIGNATURE,
         }
         if allowed.get(to) != document.status:
             raise ConflictError(
@@ -919,19 +1083,19 @@ class AgreementService:
             )
         now = datetime.now(UTC)
         document.status = to
+        by = self.actor.id if self.actor else None
         if to == DocumentStatus.APPROVED:
-            document.approved_at = now
-        elif to == DocumentStatus.SENT_FOR_SIGNATURE:
-            document.sent_at = now
+            document.approved_at, document.approved_by = now, by
         else:
-            document.signed_at = now
+            document.sent_at, document.sent_by = now, by
         contract = self.session.get(TenantOccupancy, document.contract_id)
         self._log(
             to.lower(),
             "contract_documents",
             document.id,
             contract.property_id if contract else None,
-            f"Agreement {document.file_name} marked {to.lower().replace('_', ' ')}.",
+            f"Agreement {document.reference} ({document.file_name}) marked "
+            f"{to.lower().replace('_', ' ')}.",
         )
         commit(self.session)
         return document
@@ -941,8 +1105,46 @@ class AgreementService:
 
     # --- Phase 4B: prefill, contract fields, signed copies -----------------------------------
 
+    def _statuses(self, contract: TenantOccupancy) -> set[str]:
+        """Of every agreement document of the contract, all its seats included (one
+        agreement covers them all)."""
+        ids = [m.id for m in group_members(self.session, contract)]
+        return set(
+            self.session.scalars(
+                select(ContractDocument.status).where(ContractDocument.contract_id.in_(ids))
+            )
+        )
+
     def _signed(self, contract: TenantOccupancy) -> bool:
-        return any(d.status == DocumentStatus.SIGNED for d in self._documents(contract.id))
+        return DocumentStatus.SIGNED in self._statuses(contract)
+
+    def _in_signing(self, contract: TenantOccupancy) -> bool:
+        """Approved or given for signing: only the property team may replace it now."""
+        return bool(
+            self._statuses(contract) & {DocumentStatus.APPROVED, DocumentStatus.SENT_FOR_SIGNATURE}
+        )
+
+    def _lock_agreement(self, contract: TenantOccupancy) -> None:
+        """One change at a time to the documents of a contract (and of all its seats).
+        Without it, generating at the moment a signed copy is uploaded could mark the
+        signed agreement superseded."""
+        key = f"agreement:{contract.group_id or contract.id}"
+        self.session.execute(select(func.pg_advisory_xact_lock(func.hashtextextended(key, 0))))
+        self.session.refresh(contract)
+
+    def _locked_document(self, document_id: uuid.UUID) -> ContractDocument:
+        contract_id = self.session.scalar(
+            select(ContractDocument.contract_id).where(ContractDocument.id == document_id)
+        )
+        if contract_id is None:
+            raise NotFoundError("Document not found.")
+        self._lock_agreement(require(self.session, TenantOccupancy, contract_id, "Contract"))
+        return self.session.scalars(
+            select(ContractDocument)
+            .where(ContractDocument.id == document_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        ).one()
 
     def prefill_preview(self, contract: TenantOccupancy) -> list[dict[str, Any]]:
         """What the tenant's record would put in the agreement details, next to what is
@@ -1069,11 +1271,13 @@ class AgreementService:
         """Store the scan of the paper-signed agreement and mark the document SIGNED.
         Evidence of a paper signature, not a verified digital signature. Never activates
         the contract. A current copy is replaced only with a reason; the old one stays."""
-        document = self.session.scalar(
-            select(ContractDocument).where(ContractDocument.id == document_id).with_for_update()
-        )
-        if document is None:
-            raise NotFoundError("Document not found.")
+        document = self._locked_document(document_id)
+        contract = require(self.session, TenantOccupancy, document.contract_id, "Contract")
+        if document.status != DocumentStatus.SIGNED and self._signed(contract):
+            raise ConflictError(
+                "Another agreement for this contract is already signed. It covers every seat "
+                "and is never replaced."
+            )
         if len(data) > MAX_SIGNED_COPY_BYTES:
             raise BadRequestError("The signed copy is larger than 20 MB.")
         if not data.startswith(b"%PDF-"):
@@ -1115,7 +1319,6 @@ class AgreementService:
         )
         copy.object_path = f"contracts/signed/{document.contract_id}/{copy.id}.pdf"
         storage.put(copy.object_path, data, PDF)
-        contract = self.session.get(TenantOccupancy, document.contract_id)
         try:
             now = datetime.now(UTC)
             if current is not None:
@@ -1133,7 +1336,7 @@ class AgreementService:
                 "signed_copy_replaced" if current else "signed_copy_uploaded",
                 "contract_documents",
                 document.id,
-                contract.property_id if contract else None,
+                contract.property_id,
                 (
                     f"Signed copy of {document.file_name} replaced. Reason: {reason}"
                     if current
@@ -1292,6 +1495,7 @@ class AgreementService:
             "pricing.deposit_words": _words(deposit),  # type: ignore[arg-type]
             "pricing.currency": contract.currency,
             "document.generated_on": _day(business_today()),  # IST date, not UTC
+            "document.reference": PREVIEW_REFERENCE,  # generate() puts in the real one
             "contract.other_charges": (contract.contract_fields or {}).get("other_charges"),
             "contract.category": CATEGORY_LABEL.get(contract.category or ""),
             "contract.lock_in_period": contract.lock_in_period,
@@ -1375,17 +1579,25 @@ class AgreementService:
         }
         return {k: v for k, v in out.items() if v}
 
-    def _documents(self, contract_id: uuid.UUID) -> list[ContractDocument]:
+    def _documents(
+        self, contract_id: uuid.UUID, *, refresh: bool = False
+    ) -> list[ContractDocument]:
         return list(
             self.session.scalars(
                 select(ContractDocument)
                 .where(ContractDocument.contract_id == contract_id)
                 .order_by(ContractDocument.created_at.desc(), ContractDocument.id)
+                .execution_options(populate_existing=refresh)
             )
         )
 
-    def _template(self, template_id: uuid.UUID) -> ContractTemplate:
-        template = self.session.get(ContractTemplate, template_id)
+    def _lock_templates(self) -> None:
+        """One template change at a time, so versions and the active one never clash."""
+        key = func.hashtextextended("contract-templates", 0)
+        self.session.execute(select(func.pg_advisory_xact_lock(key)))
+
+    def _template(self, template_id: uuid.UUID, *, refresh: bool = False) -> ContractTemplate:
+        template = self.session.get(ContractTemplate, template_id, populate_existing=refresh)
         if template is None:
             raise NotFoundError("Template not found.")
         return template

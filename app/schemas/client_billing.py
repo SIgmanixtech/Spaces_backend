@@ -8,7 +8,13 @@ from typing import Literal
 
 from pydantic import Field
 
-from app.models.enums import ChargeCategory, InvoiceStatus, PaymentMethod, PaymentStatus
+from app.models.enums import (
+    ChargeCategory,
+    InvoiceStatus,
+    PaymentMethod,
+    PaymentStatus,
+    TaxTreatment,
+)
 from app.schemas.common import ReadSchema
 
 
@@ -39,6 +45,18 @@ class CustomerPayment(ReadSchema):
 class CustomerInvoice(ReadSchema):
     id: uuid.UUID
     reference: str
+    invoice_number: str | None = Field(
+        default=None,
+        description="The tax invoice number, given when it is issued, e.g. INV 26-27-065.",
+    )
+    gst_treatment: TaxTreatment | None = None
+    gst_rate: Decimal | None = None
+    taxable: Decimal = Field(default=Decimal(0), description="The charges before GST.")
+    cgst: Decimal = Decimal(0)
+    sgst: Decimal = Decimal(0)
+    round_off: Decimal = Field(
+        default=Decimal(0), description="Already in the total, to make it whole rupees."
+    )
     contract_reference: str | None
     booking_reference: str | None = None
     purpose: Literal["LEASE", "MAINTENANCE"] | None = None
@@ -52,7 +70,9 @@ class CustomerInvoice(ReadSchema):
     period_end: date | None
     currency: str
     lines: list[CustomerInvoiceLine]
-    total: Decimal = Field(description="The sum of the lines.")
+    total: Decimal = Field(
+        description="The sum of the lines; with GST, what is to be paid, in whole rupees."
+    )
     paid: Decimal = Field(description="Verified payments only.")
     awaiting_verification: Decimal
     outstanding: Decimal = Field(description="Total minus verified payments.")

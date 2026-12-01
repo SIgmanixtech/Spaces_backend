@@ -13,6 +13,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, Form, UploadFile
 from pydantic import TypeAdapter, ValidationError
+from sqlalchemy import select
 
 from app.api.dependencies import CurrentAdmin, DbSession
 from app.api.responses import NOT_FOUND, PROTECTED, _error
@@ -29,6 +30,7 @@ from app.models.enums import (
 )
 from app.models.property import Property
 from app.models.tenant import TenantOccupancy
+from app.models.user import AppUser
 from app.schemas.agreement import (
     AdminAgreementRead,
     AdminDocumentRead,
@@ -39,6 +41,7 @@ from app.schemas.agreement import (
     ContractFieldsInput,
     CustomFieldsInput,
     CustomFieldValue,
+    DocumentPreview,
     DocumentRead,
     FieldCatalogue,
     LinkRead,
@@ -94,9 +97,17 @@ def admin_agreement_read(
     template: ContractTemplate | None = plan["template"]
     documents = service.documents(contract.id)
     copies = service.current_copies({d.id for d in documents})
+    ids = {u for d in documents for u in (d.generated_by, d.approved_by, d.sent_by) if u}
+    names = {
+        u.id: u.full_name or u.email
+        for u in service.session.scalars(select(AppUser).where(AppUser.id.in_(ids)))
+    }
     docs = []
     for d in documents:
         read = AdminDocumentRead.model_validate(d)
+        read.generated_by_name = names.get(d.generated_by)
+        read.approved_by_name = names.get(d.approved_by)
+        read.sent_by_name = names.get(d.sent_by)
         read.values = dict(d.data or {})
         copy = copies.get(d.id)
         read.signed_copy = SignedCopyRead.model_validate(copy) if copy else None
@@ -125,6 +136,7 @@ def admin_agreement_read(
     return AdminAgreementRead(
         **base.model_dump(exclude={"documents"}),
         documents=docs,
+        template_reason=plan["template_reason"],
         lifecycle=lifecycle,
         custom_fields=[
             CustomFieldValue(**f, value=entered.get(f["key"]))
@@ -199,7 +211,10 @@ def list_templates(
     "/contract-templates",
     response_model=TemplateRead,
     status_code=201,
-    responses={400: _error("Not a usable Word document or an unknown field.")},
+    responses={
+        **CONFLICT,
+        400: _error("Not a usable Word document, an unknown field or an unknown space type."),
+    },
     summary="Upload a contract template (DOCX); it starts as a draft",
 )
 def upload_template(
@@ -226,6 +241,13 @@ def upload_template(
         ContractCategory | None,
         Form(description="SPACE, OFFICE, GOVERNMENT, PARKING or COMMERCIAL (D9.2). Omit for all."),
     ] = None,
+    space_types: Annotated[
+        str,
+        Form(
+            description="Comma-separated space types the template is for, e.g. "
+            "CONFERENCE_ROOM,MEETING_ROOM. Empty: any type."
+        ),
+    ] = "",
 ) -> TemplateRead:
     data = file.file.read(MAX_TEMPLATE_BYTES + 1)
     if not data:
@@ -242,6 +264,7 @@ def upload_template(
             notes=notes,
             custom_fields=fields,
             category=category,
+            space_types=[t.strip() for t in space_types.split(",") if t.strip()],
         )
     )
 
@@ -401,6 +424,34 @@ def generate_document(
     return DocumentRead.model_validate(
         AgreementService(session, admin, storage).generate(contract, admin=True)
     )
+
+
+@router.get(
+    "/contracts/{contract_id}/agreement/preview",
+    response_model=DocumentPreview,
+    responses={**NOT_FOUND, **CONFLICT, 400: _error("Details are missing.")},
+    summary="Read what a new agreement would say now; stores nothing",
+)
+def preview_agreement(
+    admin: CurrentAdmin, session: DbSession, storage: Storage, contract_id: uuid.UUID
+) -> DocumentPreview:
+    contract = require(session, TenantOccupancy, contract_id, "Contract")
+    blocks = AgreementService(session, admin, storage).preview(contract)
+    return DocumentPreview.model_validate({"blocks": blocks})
+
+
+@router.get(
+    "/contract-documents/{document_id}/preview",
+    response_model=DocumentPreview,
+    responses={**NOT_FOUND, **CONFLICT},
+    summary="Read a stored agreement",
+)
+def preview_document(
+    admin: CurrentAdmin, session: DbSession, storage: Storage, document_id: uuid.UUID
+) -> DocumentPreview:
+    document = require(session, ContractDocument, document_id, "Document")
+    blocks = AgreementService(session, admin, storage).document_preview(document)
+    return DocumentPreview.model_validate({"blocks": blocks})
 
 
 def _advance(to: DocumentStatus, summary: str):  # type: ignore[no-untyped-def]

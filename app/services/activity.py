@@ -27,7 +27,7 @@ from app.core.errors import BadRequestError
 from app.db.base import Base
 from app.models.account import Account
 from app.models.activity import ActivityLog
-from app.models.agreement import ContractDocument, ContractTemplate
+from app.models.agreement import BookingDocument, ContractDocument, ContractTemplate
 from app.models.amenity import PropertyAmenity
 from app.models.asset import Asset
 from app.models.booking import Booking
@@ -78,6 +78,7 @@ ENTITY_LABELS = {
     "reimbursement_expenses": "Reimbursement expense",
     "contract_templates": "Contract template",
     "contract_documents": "Contract document",
+    "booking_documents": "Booking agreement",
     "leads": "Lead",
     "lead_imports": "Lead import",
     "meta_lead_forms": "Meta lead form",
@@ -102,6 +103,9 @@ ACTION_LABELS = {
     "terminated": "Terminated",
     "uploaded": "Uploaded",
     "generated": "Generated",
+    "sent_for_signature": "Given for signing",
+    "signed_copy_uploaded": "Signed copy uploaded",
+    "signed_copy_replaced": "Signed copy replaced",
     "reviewed": "Reviewed",
     "client_invited": "Client app invitation sent",
     "client_activated": "Client app activated",
@@ -143,6 +147,7 @@ MODELS: dict[str, type[Base]] = {
     "reimbursement_expenses": ReimbursementExpense,
     "contract_templates": ContractTemplate,
     "contract_documents": ContractDocument,
+    "booking_documents": BookingDocument,
     "leads": Lead,
     "lead_imports": LeadImportBatch,
     "meta_lead_forms": MetaLeadForm,

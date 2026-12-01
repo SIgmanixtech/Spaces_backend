@@ -3,17 +3,21 @@ agreements. Administrators only; never exposed to the client app."""
 
 import uuid
 
-from fastapi import APIRouter
+from fastapi import APIRouter, UploadFile
 
 from app.api.dependencies import CurrentAdmin, DbSession
 from app.api.responses import NOT_FOUND, PROTECTED, _error
+from app.api.v1.endpoints.files import Storage
+from app.schemas.agreement import LinkRead
 from app.schemas.company import (
     CompanyProfileCreate,
     CompanyProfileRead,
     CompanyProfileUpdate,
+    NextInvoiceNumber,
     ProfileProperties,
 )
 from app.services.company_profiles import CompanyProfileService
+from app.services.tenant_signature import LINK_SECONDS, SIGNATURE_MAX_BYTES
 
 router = APIRouter(prefix="/company-profiles", tags=["Company profiles"], responses=PROTECTED)
 BAD = {400: _error("A property id does not exist.")}
@@ -58,6 +62,68 @@ def update_profile(
     return CompanyProfileService(session, admin).update(
         profile_id, body.model_dump(exclude_unset=True)
     )
+
+
+@router.put(
+    "/{profile_id}/next-invoice-number",
+    response_model=CompanyProfileRead,
+    responses={
+        **NOT_FOUND,
+        400: _error("The profile has no GSTIN."),
+        409: _error("That number is already used."),
+    },
+    summary="Set the next tax invoice number of this financial year",
+)
+def set_next_invoice_number(
+    admin: CurrentAdmin, session: DbSession, profile_id: uuid.UUID, body: NextInvoiceNumber
+) -> CompanyProfileRead:
+    """Continues the numbers already used outside the app. It only goes up."""
+    return CompanyProfileService(session, admin).set_next_number(profile_id, body.next_number)
+
+
+@router.get(
+    "/{profile_id}/signature",
+    response_model=LinkRead,
+    responses=NOT_FOUND,
+    summary="A short-lived link to the signature printed on invoices",
+)
+def get_profile_signature(
+    admin: CurrentAdmin, session: DbSession, storage: Storage, profile_id: uuid.UUID
+) -> LinkRead:
+    url = CompanyProfileService(session, admin).signature_link(profile_id, storage)
+    return LinkRead(url=url, expires_in=LINK_SECONDS)
+
+
+@router.put(
+    "/{profile_id}/signature",
+    response_model=CompanyProfileRead,
+    responses={**NOT_FOUND, 400: _error("Not a PNG or JPG image, or larger than 2 MB.")},
+    summary="Add or replace the signature printed on invoices",
+)
+def put_profile_signature(
+    admin: CurrentAdmin,
+    session: DbSession,
+    storage: Storage,
+    profile_id: uuid.UUID,
+    signature: UploadFile,
+) -> CompanyProfileRead:
+    """PNG or JPG, at most 2 MB. Printed on invoices issued from now on; invoices already
+    issued keep theirs."""
+    return CompanyProfileService(session, admin).set_signature(
+        profile_id, signature.file.read(SIGNATURE_MAX_BYTES + 1), storage
+    )
+
+
+@router.delete(
+    "/{profile_id}/signature",
+    response_model=CompanyProfileRead,
+    responses=NOT_FOUND,
+    summary="Stop printing the signature on new invoices",
+)
+def delete_profile_signature(
+    admin: CurrentAdmin, session: DbSession, profile_id: uuid.UUID
+) -> CompanyProfileRead:
+    return CompanyProfileService(session, admin).remove_signature(profile_id)
 
 
 @router.put(

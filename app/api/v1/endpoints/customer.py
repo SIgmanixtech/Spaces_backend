@@ -63,7 +63,11 @@ from app.services.auth import (
     get_auth_gateway,
     open_session,
 )
-from app.services.booking_agreements import LIFECYCLE, BookingAgreementService
+from app.services.booking_agreements import (
+    CUSTOMER_STATUSES,
+    LIFECYCLE,
+    BookingAgreementService,
+)
 from app.services.catalogue import CatalogueService
 from app.services.client_access import NOT_ACTIVATED, ClientAccessService
 from app.services.customer_billing import CustomerBillingService
@@ -229,7 +233,7 @@ def my_booking_agreement(
     shown = [
         d
         for d in BookingAgreementService(session, user).documents(booking.id)
-        if d.status in ("APPROVED", "SIGNED")
+        if d.status in CUSTOMER_STATUSES
     ]
     if not shown:
         return None
@@ -259,7 +263,7 @@ def download_my_booking_agreement(
     signed: bool = False,
 ) -> LinkRead:
     document = session.get(BookingDocument, document_id)
-    if document is None or document.status not in ("APPROVED", "SIGNED"):
+    if document is None or document.status not in CUSTOMER_STATUSES:
         raise NotFoundError("Document not found.")
     # Raises 404 unless the booking is this customer's.
     CustomerService(session, user).own_booking(document.booking_id)
@@ -547,9 +551,11 @@ def my_invoice(user: CurrentCustomer, session: DbSession, invoice_id: uuid.UUID)
     },
     summary="One of my issued invoices as a PDF",
 )
-def my_invoice_pdf(user: CurrentCustomer, session: DbSession, invoice_id: uuid.UUID) -> Response:
+def my_invoice_pdf(
+    user: CurrentCustomer, session: DbSession, storage: StorageFactory, invoice_id: uuid.UUID
+) -> Response:
     """Only the customer's own ISSUED invoices; 404 for any other."""
-    return pdf_response(*_billing(user, session).pdf(invoice_id))
+    return pdf_response(*_billing(user, session).pdf(invoice_id, storage))
 
 
 @router.get(

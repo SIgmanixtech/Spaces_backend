@@ -1,6 +1,7 @@
 """Invoices, payments, balances, deposits, and spaces and bookings across tenant accounts.
 Administrators only. Amounts and dates are as entered; nothing is calculated except sums of
-lines and of verified payments. Deposits and advances are never invoiced or paid here."""
+lines and of verified payments, and GST at the rate on the invoice. Deposits and advances
+are never invoiced or paid here."""
 
 import uuid
 
@@ -8,6 +9,7 @@ from fastapi import APIRouter, Response
 
 from app.api.dependencies import CurrentAdmin, DbSession, ListParams
 from app.api.responses import NOT_FOUND, PROTECTED, _error
+from app.api.v1.endpoints.files import StorageFactory
 from app.models.enums import InvoiceStatus, PaymentStatus
 from app.schemas.common import Page
 from app.schemas.invoice import (
@@ -88,9 +90,11 @@ def make_monthly_drafts(admin: CurrentAdmin, session: DbSession) -> MonthlyDraft
     responses={**NOT_FOUND, 200: {"content": {"application/pdf": {}}}, **NO_PDF},
     summary="An invoice as a PDF",
 )
-def invoice_pdf(admin: CurrentAdmin, session: DbSession, invoice_id: uuid.UUID) -> Response:
+def invoice_pdf(
+    admin: CurrentAdmin, session: DbSession, storage: StorageFactory, invoice_id: uuid.UUID
+) -> Response:
     """A draft or cancelled invoice is marked as such on every page."""
-    return pdf_response(*InvoiceService(session, admin).pdf(invoice_id))
+    return pdf_response(*InvoiceService(session, admin).pdf(invoice_id, storage))
 
 
 @router.get(

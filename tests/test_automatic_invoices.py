@@ -161,7 +161,7 @@ def test_one_monthly_draft_per_contract_and_never_twice(api: TestClient, hub: di
 def test_the_next_month_gets_its_own_draft_and_maintenance_is_only_suggested(
     api: TestClient, hub: dict, db_session: Session
 ) -> None:
-    made = contract(api, new_tenant(api)["id"], hub)
+    contract(api, new_tenant(api)["id"], hub)
     run(api)
     [draft] = invoices(api)
     api.put(
@@ -182,7 +182,8 @@ def test_the_next_month_gets_its_own_draft_and_maintenance_is_only_suggested(
     assert draft["reference"] in following["notes"] and "500" in following["notes"]
     [suggested] = api.get(f"{ADMIN}/invoices/{following['id']}/suggestions").json()
     assert (suggested["category"], float(suggested["amount"])) == ("MAINTENANCE_FEE", 500.0)
-    assert made["reference"] in suggested["description"]
+    assert suggested["description"] == "Maintenance Charges"
+    assert draft["reference"] in suggested["source"]
 
 
 def test_a_month_already_charged_by_hand_is_skipped(api: TestClient, hub: dict) -> None:
@@ -244,7 +245,8 @@ def test_a_several_seat_contract_is_one_draft(
     db_session.commit()
     assert len(run(api)["created"]) == 1
     [draft] = invoices(api)
-    assert float(draft["total"]) == 6000.0 and "(2 spaces)" in draft["lines"][0]["description"]
+    assert float(draft["total"]) == 6000.0 and "2 spaces together" in draft["notes"]
+    assert draft["lines"][0]["description"] == "Lease Services - Seat"
     assert run(api)["created"] == []
 
 
@@ -393,8 +395,8 @@ def test_customers_download_only_their_own_issued_invoices(
         draft["reference"],
         profile["legal_name"],
         "Priya & Sons <Design>",
-        "INR 12,000.00",
-        "Rupees Twelve Thousand Only",
+        "₹ 12,000.00",
+        "Amount in Words: Twelve Thousand Only",
         BANK["bank_account_number"],
         "not a GST tax invoice",
     ):
@@ -456,6 +458,6 @@ def test_the_pdf_needs_the_billing_company(
 
 
 def test_text_the_pdf_cannot_print_is_refused() -> None:
-    assert _text("₹500 & <b>") == "INR 500 &amp; &lt;b&gt;"
+    assert _text("₹500 & <b>") == "₹500 &amp; &lt;b&gt;"
     with pytest.raises(ConflictError, match="cannot print"):
         _text("ప్రియ")

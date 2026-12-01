@@ -8,7 +8,8 @@ Rules this module keeps:
 * The DOCX is stored once (bytes before the row; removed again if the row cannot be saved)
   and never rewritten. Storing the same file for the same booking again returns the
   existing document: no duplicate, no new reference.
-* Status moves GENERATED -> APPROVED -> SIGNED only by explicit administrator actions.
+* Status moves GENERATED -> APPROVED -> SENT_FOR_SIGNATURE (optional) -> SIGNED only by
+  explicit administrator actions, each under the same lock on the booking.
   SIGNED needs the uploaded signed copy (PDF) and both parties named; nothing is marked
   signed automatically. A signed document is never replaced. A newer unsigned file for the
   same booking SUPERSEDES the older unsigned one, which stays in the history.
@@ -46,8 +47,14 @@ from app.services.agreements import (
     MAX_SIGNED_COPY_BYTES,
     MAX_TEMPLATE_BYTES,
     PDF,
+    PREVIEW_REFERENCE,
     _custom_value,
     check_signers,
+    check_stored,
+    fill_template,
+    missing_details,
+    pick_template,
+    template_reason,
 )
 from app.services.base import commit, flush, log_activity
 from app.services.booking_terms import (
@@ -57,10 +64,16 @@ from app.services.booking_terms import (
     Fee,
     booking_values,
 )
+from app.services.document_text import document_blocks
 from app.services.occupancy import business_today
 from app.storage import ObjectStorage, StorageError
 
-AGREEMENT_TYPE = "CONFERENCE_ROOM_USAGE"
+# A booking of a meeting, conference or training room; anything else is SPACE_USAGE.
+ROOM_TYPES = {"CONFERENCE_ROOM", "MEETING_ROOM", "TRAINING_ROOM"}
+# The start of a new reference, by agreement type.
+REFERENCE_PREFIX = {"CONFERENCE_ROOM_USAGE": "CRA", "SPACE_USAGE": "BKA"}
+# What a customer may see: never a draft, never one that was replaced.
+CUSTOMER_STATUSES = ("APPROVED", "SENT_FOR_SIGNATURE", "SIGNED")
 AGREEMENT_LABEL = "Booking agreement"
 _AADHAAR = re.compile(r"^[0-9]{4}$")
 # Values that come from the generate form, not from records: never "missing" in a plan.
@@ -79,6 +92,7 @@ _REFERENCE = re.compile(r"^[A-Z0-9][A-Z0-9-]{2,39}$")
 LIFECYCLE = {
     "GENERATED": "Generated - pending review",
     "APPROVED": "Approved - ready for signing",
+    "SENT_FOR_SIGNATURE": "Given for signing",
     "SIGNED": "Signed - copy uploaded",
     "SUPERSEDED": "Superseded",
 }
@@ -104,19 +118,29 @@ class BookingAgreementService:
 
     # --- reads -----------------------------------------------------------------------------
 
-    def documents(self, booking_id: uuid.UUID) -> list[BookingDocument]:
+    def documents(self, booking_id: uuid.UUID, *, refresh: bool = False) -> list[BookingDocument]:
         self._booking(booking_id)
         return list(
             self.session.scalars(
                 select(BookingDocument)
                 .where(BookingDocument.booking_id == booking_id)
                 .order_by(BookingDocument.created_at.desc(), BookingDocument.id)
+                .execution_options(populate_existing=refresh)
             )
         )
 
     def get(self, document_id: uuid.UUID, *, lock: bool = False) -> BookingDocument:
+        """With ``lock``: the booking first, as storing does, so a new draft can never
+        supersede an agreement that is being signed at the same moment."""
         query = select(BookingDocument).where(BookingDocument.id == document_id)
-        document = self.session.scalar(query.with_for_update() if lock else query)
+        if lock:
+            booking_id = self.session.scalar(
+                select(BookingDocument.booking_id).where(BookingDocument.id == document_id)
+            )
+            if booking_id is not None:
+                self._booking(booking_id, lock=True)
+            query = query.with_for_update().execution_options(populate_existing=True)
+        document = self.session.scalar(query)
         if document is None:
             raise NotFoundError("Agreement not found.")
         return document
@@ -127,6 +151,13 @@ class BookingAgreementService:
         if path is None:
             raise NotFoundError("This agreement has no signed copy.")
         return self._storage().signed_url(path, expires_in).url
+
+    def document_preview(self, document_id: uuid.UUID) -> list[dict[str, Any]]:
+        """The text of a stored agreement, from its unchanged file."""
+        document = self.get(document_id)
+        return document_blocks(
+            check_stored(self._storage(), document.object_path, document.sha256, "agreement")
+        )
 
     # --- writes ----------------------------------------------------------------------------
 
@@ -156,7 +187,7 @@ class BookingAgreementService:
         if not is_docx(data):
             raise BadRequestError("Upload the agreement as a Word document (.docx).")
         digest = hashlib.sha256(data).hexdigest()
-        existing = self.documents(booking.id)
+        existing = self.documents(booking.id, refresh=True)
         for document in existing:
             if document.sha256 == digest:
                 return document, False  # the same file: the same document
@@ -164,7 +195,10 @@ class BookingAgreementService:
             raise ConflictError("This booking's agreement is already signed; it is never replaced.")
         if generated_on is not None and generated_on > business_today():
             raise BadRequestError("The generation date cannot be in the future.")
-        ref = (reference or "").strip().upper() or self._next_reference(booking, existing)
+        agreement_type = self._agreement_type(booking)
+        ref = (reference or "").strip().upper() or self._next_reference(
+            booking, existing, agreement_type
+        )
         if not _REFERENCE.match(ref):
             raise BadRequestError("The reference may use capital letters, digits and hyphens.")
         if self.session.scalar(select(BookingDocument.id).where(BookingDocument.reference == ref)):
@@ -175,7 +209,7 @@ class BookingAgreementService:
             id=uuid.uuid4(),
             reference=ref,
             booking_id=booking.id,
-            agreement_type=AGREEMENT_TYPE,
+            agreement_type=agreement_type,
             status="GENERATED",
             bucket=storage.bucket,
             file_name=(file_name or f"{ref}.docx")[-255:],
@@ -193,7 +227,7 @@ class BookingAgreementService:
         try:
             now = datetime.now(UTC)
             for older in existing:
-                if older.status in ("GENERATED", "APPROVED"):
+                if older.status in ("GENERATED", "APPROVED", "SENT_FOR_SIGNATURE"):
                     older.status = "SUPERSEDED"
                     older.superseded_at = now
             self.session.add(document)
@@ -227,6 +261,28 @@ class BookingAgreementService:
         commit(self.session)
         return document
 
+    def send(self, document_id: uuid.UUID) -> BookingDocument:
+        """Record that the approved agreement was given to the customer for signing.
+        Sends nothing itself."""
+        document = self.get(document_id, lock=True)
+        if document.status != "APPROVED":
+            raise ConflictError(
+                f"A {document.status.lower().replace('_', ' ')} agreement cannot be given for "
+                "signing; only an approved one."
+            )
+        document.status = "SENT_FOR_SIGNATURE"
+        document.sent_at = datetime.now(UTC)
+        document.sent_by = self.actor.id if self.actor else None
+        booking = self.session.get(Booking, document.booking_id)
+        self._log(
+            "sent_for_signature",
+            document,
+            booking,
+            f"{AGREEMENT_LABEL} {document.reference} given for signing.",
+        )
+        commit(self.session)
+        return document
+
     def upload_signed_copy(
         self,
         document_id: uuid.UUID,
@@ -241,7 +297,7 @@ class BookingAgreementService:
         document = self.get(document_id, lock=True)
         if document.status == "SIGNED":
             raise ConflictError("This agreement is already signed; its signed copy is kept.")
-        if document.status != "APPROVED":
+        if document.status not in ("APPROVED", "SENT_FOR_SIGNATURE"):
             raise ConflictError(
                 f"A {document.status.lower()} agreement cannot be signed. Approve it first."
             )
@@ -284,28 +340,35 @@ class BookingAgreementService:
 
     # --- generation from an approved booking template (migration 0027) -------------------
 
-    def select_template(self, property_id: uuid.UUID) -> ContractTemplate | None:
-        """The ACTIVE booking agreement template: the property's own, else the default."""
-        for scope in (
-            ContractTemplate.property_id == property_id,
-            ContractTemplate.property_id.is_(None),
-        ):
-            found = self.session.scalar(
+    def _active_templates(self) -> list[ContractTemplate]:
+        return list(
+            self.session.scalars(
                 select(ContractTemplate).where(
                     ContractTemplate.contract_type == TemplateType.BOOKING_AGREEMENT,
                     ContractTemplate.status == TemplateStatus.ACTIVE,
-                    scope,
                 )
             )
-            if found is not None:
-                return found
-        return None
+        )
+
+    def _space_type(self, booking: Booking) -> str | None:
+        return self.session.scalar(select(Space.space_type).where(Space.id == booking.space_id))
+
+    def _agreement_type(self, booking: Booking) -> str:
+        room = self._space_type(booking) in ROOM_TYPES
+        return "CONFERENCE_ROOM_USAGE" if room else "SPACE_USAGE"
 
     def plan(self, booking_id: uuid.UUID) -> dict[str, Any]:
         """Where generation stands: the template, what is missing from the records, a problem
         that stops it, and the fee suggested from the booking's quote and pricing."""
         booking = self._booking(booking_id)
-        template = self.select_template(booking.property_id)
+        active = self._active_templates()
+        kind = self._space_type(booking)
+        template = pick_template(
+            active,
+            property_id=booking.property_id,
+            category=None,
+            space_types={kind} if kind else set(),
+        )
         problem: str | None = None
         documents = self.documents(booking.id)
         if booking.status not in (BookingStatus.CONFIRMED, BookingStatus.COMPLETED):
@@ -318,6 +381,11 @@ class BookingAgreementService:
                 "The booking is not linked to a tenant. Add the customer in CRM > Tenants (or "
                 "use the email of an existing tenant) so their details can be printed."
             )
+        elif template is None and active:
+            problem = (
+                "No approved booking agreement template is for this property and type of "
+                "space. Upload one for it in Contract Templates and approve it."
+            )
         elif template is None:
             problem = (
                 "No approved booking agreement template is active. Upload one in Contract "
@@ -327,7 +395,7 @@ class BookingAgreementService:
             problem = "This booking's agreement is signed; it is never generated again."
         missing: list[str] = []
         if template is not None and problem is None:
-            values = self._values(booking, template, None, "PREVIEW", None, None)
+            values = self._values(booking, template, None, PREVIEW_REFERENCE, None, None)
             form_labels = {BOOKING_PLACEHOLDERS[k] for k in _FROM_FORM}
             missing = [
                 m
@@ -342,6 +410,7 @@ class BookingAgreementService:
         return {
             "booking": booking,
             "template": template,
+            "template_reason": template_reason(template) if template else None,
             "problem": problem,
             "missing": missing,
             "custom_fields": list(template.custom_fields or []) if template else [],
@@ -365,6 +434,50 @@ class BookingAgreementService:
     ) -> tuple[BookingDocument, bool]:
         """Fill the approved booking template with the booking's records and the typed fee,
         and store the result as the booking's agreement (GENERATED; never approves)."""
+        booking = self._booking(booking_id, lock=True)
+        reference = self._next_reference(
+            booking, self.documents(booking.id, refresh=True), self._agreement_type(booking)
+        )
+        template, data, printed = self._fill(
+            booking_id,
+            reference,
+            amount=amount,
+            gst_treatment=gst_treatment,
+            gst_rate=gst_rate,
+            tds_percent=tds_percent,
+            aadhaar_last4=aadhaar_last4,
+            residential_address=residential_address,
+            fields=fields,
+        )
+        return self.store(
+            booking.id,
+            data=data,
+            file_name=f"{reference} - {template.name} - {booking.reference}.docx"[-255:],
+            reference=reference,
+            notes=notes,
+            template=template,
+            values=printed,
+        )
+
+    def preview(self, booking_id: uuid.UUID, **details: Any) -> list[dict[str, Any]]:
+        """The text the agreement would have with these details: the same checks, template
+        and values as generating. Stores nothing and uses no reference."""
+        return document_blocks(self._fill(booking_id, PREVIEW_REFERENCE, **details)[1])
+
+    def _fill(
+        self,
+        booking_id: uuid.UUID,
+        reference: str,
+        *,
+        amount: Decimal,
+        gst_treatment: str,
+        gst_rate: Decimal | None,
+        tds_percent: Decimal | None = None,
+        aadhaar_last4: str | None = None,
+        residential_address: str | None = None,
+        fields: dict[str, Any] | None = None,
+    ) -> tuple[ContractTemplate, bytes, dict[str, Any]]:
+        """The template, the filled document and the values it printed. Saves nothing."""
         plan = self.plan(booking_id)
         if plan["problem"]:
             raise ConflictError(plan["problem"])
@@ -402,39 +515,15 @@ class BookingAgreementService:
             gst_rate=gst_rate or Decimal(0),
             tds_rate=tds_percent,
         )
-        existing = self.documents(booking.id)
-        reference = self._next_reference(booking, existing)
         values = self._values(booking, template, fee, reference, aadhaar, residence)
         missing = self._missing(template, values, entered)
         if missing:
-            raise BadRequestError(
-                "These details are needed before the agreement can be generated: "
-                + ", ".join(missing)
-                + ".",
-                errors=[{"field": m, "message": "Required"} for m in missing],
-            )
-
-        from docxtpl import DocxTemplate
-        from jinja2 import Environment, StrictUndefined
-
-        try:
-            source = self._storage().get(template.object_path)
-        except StorageError as exc:
-            raise ConflictError("The template file could not be read. Try again later.") from exc
+            missing_details(missing)
         context: dict[str, Any] = {k: ("" if v is None else v) for k, v in values.items()}
         context["custom"] = {
             s["key"]: entered.get(s["key"], "") for s in template.custom_fields or []
         }
-        try:
-            rendered = DocxTemplate(io.BytesIO(source))
-            rendered.render(context, Environment(undefined=StrictUndefined), autoescape=True)
-            out = io.BytesIO()
-            rendered.save(out)
-        except Exception as exc:  # the template is checked on approval; anything else is a fault
-            raise ConflictError(
-                "The agreement could not be generated from the template. The property team "
-                "has to check the template."
-            ) from exc
+        data = fill_template(self._storage(), template, context)
         printed: dict[str, Any] = {k: v for k, v in values.items() if k != "membership_items"}
         printed["fee"] = {
             "amount": str(amount),
@@ -443,15 +532,7 @@ class BookingAgreementService:
             "tds_percent": str(tds_percent) if tds_percent is not None else None,
         }
         printed["custom"] = entered
-        return self.store(
-            booking.id,
-            data=out.getvalue(),
-            file_name=f"{reference} - {template.name} - {booking.reference}.docx"[-255:],
-            reference=reference,
-            notes=notes,
-            template=template,
-            values=printed,
-        )
+        return template, data, printed
 
     def _values(
         self,
@@ -530,13 +611,17 @@ class BookingAgreementService:
 
     # --- helpers ---------------------------------------------------------------------------
 
-    def _next_reference(self, booking: Booking, existing: list[BookingDocument]) -> str:
-        base = f"CRA-{booking.reference}"
+    def _next_reference(
+        self, booking: Booking, existing: list[BookingDocument], agreement_type: str
+    ) -> str:
+        base = f"{REFERENCE_PREFIX[agreement_type]}-{booking.reference}"
         return base if not existing else f"{base}-R{len(existing) + 1}"
 
     def _booking(self, booking_id: uuid.UUID, *, lock: bool = False) -> Booking:
         query = select(Booking).where(Booking.id == booking_id)
-        booking = self.session.scalar(query.with_for_update() if lock else query)
+        if lock:
+            query = query.with_for_update().execution_options(populate_existing=True)
+        booking = self.session.scalar(query)
         if booking is None:
             raise NotFoundError("Booking not found.")
         return booking

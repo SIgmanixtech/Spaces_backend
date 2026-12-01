@@ -14,7 +14,7 @@ from app.api.v1.endpoints.files import Storage
 from app.core.errors import BadRequestError
 from app.models.agreement import BookingDocument
 from app.models.booking import Booking
-from app.schemas.agreement import LinkRead, Signer
+from app.schemas.agreement import DocumentPreview, LinkRead, Signer
 from app.schemas.booking_agreement import (
     BookingAgreementGenerate,
     BookingAgreementPlan,
@@ -144,6 +144,42 @@ def generate_booking_agreement(
     return document_read(document)
 
 
+@router.post(
+    "/bookings/{booking_id}/agreement/preview",
+    response_model=DocumentPreview,
+    responses={
+        **NOT_FOUND,
+        **CONFLICT,
+        400: _error("A typed value is not valid, or a detail is missing from the records."),
+    },
+    summary="Read what the agreement would say; stores nothing",
+)
+def preview_booking_agreement(
+    admin: CurrentAdmin,
+    session: DbSession,
+    storage: Storage,
+    booking_id: uuid.UUID,
+    body: BookingAgreementGenerate,
+) -> DocumentPreview:
+    blocks = BookingAgreementService(session, admin, storage).preview(
+        booking_id, **body.model_dump(exclude={"notes"})
+    )
+    return DocumentPreview.model_validate({"blocks": blocks})
+
+
+@router.get(
+    "/booking-documents/{document_id}/preview",
+    response_model=DocumentPreview,
+    responses={**NOT_FOUND, **CONFLICT},
+    summary="Read a stored agreement",
+)
+def preview_booking_document(
+    admin: CurrentAdmin, session: DbSession, storage: Storage, document_id: uuid.UUID
+) -> DocumentPreview:
+    blocks = BookingAgreementService(session, admin, storage).document_preview(document_id)
+    return DocumentPreview.model_validate({"blocks": blocks})
+
+
 @router.get(
     "/booking-documents/{document_id}/download",
     response_model=LinkRead,
@@ -180,6 +216,18 @@ def approve_booking_document(
     admin: CurrentAdmin, session: DbSession, document_id: uuid.UUID
 ) -> BookingDocumentRead:
     return document_read(BookingAgreementService(session, admin).approve(document_id))
+
+
+@router.post(
+    "/booking-documents/{document_id}/send",
+    response_model=BookingDocumentRead,
+    responses={**NOT_FOUND, **CONFLICT},
+    summary="Record that the approved agreement was given for signing",
+)
+def send_booking_document(
+    admin: CurrentAdmin, session: DbSession, document_id: uuid.UUID
+) -> BookingDocumentRead:
+    return document_read(BookingAgreementService(session, admin).send(document_id))
 
 
 @router.post(

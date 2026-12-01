@@ -94,7 +94,12 @@ class InvoicePreview(ReadSchema):
     period_end: date
     currency: str
     lines: list[InvoicePreviewLine]
-    total: Decimal
+    gst_treatment: TaxTreatment | None = None
+    gst_rate: Decimal | None = None
+    cgst: Decimal = Decimal(0)
+    sgst: Decimal = Decimal(0)
+    round_off: Decimal = Decimal(0)
+    total: Decimal = Field(description="With any GST, the same as the draft's total.")
     note: str
 
 

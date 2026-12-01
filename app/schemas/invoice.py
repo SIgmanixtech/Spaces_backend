@@ -1,6 +1,6 @@
 """Invoices, payments, balances, deposits, and spaces and bookings across accounts.
 Admin only. Amounts are as entered; nothing is calculated except sums of lines and of
-verified payments."""
+verified payments, and GST at the rate on the invoice."""
 
 import uuid
 from datetime import date, datetime
@@ -9,7 +9,13 @@ from typing import ClassVar, Literal, Self
 
 from pydantic import Field, model_validator
 
-from app.models.enums import ChargeCategory, InvoiceStatus, PaymentMethod, PaymentStatus
+from app.models.enums import (
+    ChargeCategory,
+    InvoiceStatus,
+    PaymentMethod,
+    PaymentStatus,
+    TaxTreatment,
+)
 from app.schemas.common import InputSchema, ReadSchema, UpdateSchema
 
 _Amount = Field(ge=0, max_digits=12, decimal_places=2)
@@ -24,6 +30,17 @@ class InvoiceCreate(InputSchema):
     period_end: date | None = None
     currency: str = Field(default="INR", pattern=r"^[A-Z]{3}$")
     notes: str | None = Field(default=None, max_length=5000)
+    gst_treatment: TaxTreatment | None = Field(
+        default=None, description="Empty: as recorded on the contract, if any."
+    )
+    gst_rate: Decimal | None = Field(
+        default=None,
+        gt=0,
+        le=100,
+        max_digits=5,
+        decimal_places=2,
+        description="Only with INCLUDED or ADDITIONAL. Never assumed.",
+    )
 
     @model_validator(mode="after")
     def _dates(self) -> Self:
@@ -46,6 +63,17 @@ class InvoiceUpdate(UpdateSchema):
     period_end: date | None = None
     currency: str | None = Field(default=None, pattern=r"^[A-Z]{3}$")
     notes: str | None = Field(default=None, max_length=5000)
+    gst_treatment: TaxTreatment | None = Field(
+        default=None, description="Null: no GST is worked out."
+    )
+    gst_rate: Decimal | None = Field(
+        default=None,
+        gt=0,
+        le=100,
+        max_digits=5,
+        decimal_places=2,
+        description="Only with INCLUDED or ADDITIONAL. Never assumed.",
+    )
 
 
 class InvoiceLineInput(InputSchema):
@@ -81,6 +109,22 @@ class CategoryTotal(ReadSchema):
 class InvoiceRead(ReadSchema):
     id: uuid.UUID
     reference: str
+    invoice_number: str | None = Field(
+        default=None,
+        description="The tax invoice number, given when it is issued, e.g. INV 26-27-065.",
+    )
+    gst_treatment: TaxTreatment | None = None
+    gst_rate: Decimal | None = None
+    taxable: Decimal = Field(default=Decimal(0), description="The charges before GST.")
+    cgst: Decimal = Decimal(0)
+    sgst: Decimal = Decimal(0)
+    round_off: Decimal = Field(
+        default=Decimal(0), description="Already in the total, to make it whole rupees."
+    )
+    issue_problems: list[str] = Field(
+        default_factory=list,
+        description="One draft only (not in lists): what stops it from being issued.",
+    )
     account_id: uuid.UUID
     tenant_name: str
     contract_id: uuid.UUID | None
@@ -105,7 +149,9 @@ class InvoiceRead(ReadSchema):
     notes: str | None
     lines: list[InvoiceLineRead]
     category_totals: list[CategoryTotal] = Field(description="Each category separately.")
-    total: Decimal = Field(description="The sum of the lines.")
+    total: Decimal = Field(
+        description="The sum of the lines; with GST, what is to be paid, in whole rupees."
+    )
     paid: Decimal = Field(description="Verified payments.")
     awaiting_verification: Decimal
     outstanding: Decimal = Field(description="Total minus verified payments.")

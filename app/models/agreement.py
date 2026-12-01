@@ -67,18 +67,21 @@ class ContractTemplate(UUIDPrimaryKeyMixin, TimestampMixin, Base):
             "contract_type",
             text("coalesce(category, '')"),
             text("coalesce(property_id, '00000000-0000-0000-0000-000000000000'::uuid)"),
+            "space_types",
             "version",
             unique=True,
         ),
         CheckConstraint("version > 0", name="version_positive"),
         CheckConstraint("(status = 'DRAFT') = (approved_at IS NULL)", name="approved_unless_draft"),
-        # At most one ACTIVE template per agreement type and category, for a property or as
-        # the default (D9.2).
+        CheckConstraint("jsonb_typeof(space_types) = 'array'", name="space_types_list"),
+        # At most one ACTIVE template per agreement type, category and space types, for a
+        # property or as the default (D9.2, migration 0031).
         Index(
             "uq_contract_templates_active",
             "contract_type",
             text("coalesce(category, '')"),
             text("coalesce(property_id, '00000000-0000-0000-0000-000000000000'::uuid)"),
+            "space_types",
             unique=True,
             postgresql_where=text("status = 'ACTIVE'"),
         ),
@@ -90,6 +93,10 @@ class ContractTemplate(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     # Null: the default for every property without its own template of this type.
     property_id: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("properties.id", ondelete="RESTRICT"), index=True
+    )
+    # The space types it is for, sorted; empty: any type (migration 0031).
+    space_types: Mapped[list[str]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'[]'::jsonb")
     )
     name: Mapped[str] = mapped_column(String(200), nullable=False)
     version: Mapped[int] = mapped_column(Integer, nullable=False)
@@ -124,13 +131,33 @@ class ContractTemplate(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     retired_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
+agreement_reference_seq = Sequence("agreement_reference_seq", metadata=Base.metadata)
+
+
 class ContractDocument(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     __tablename__ = "contract_documents"
     __table_args__ = (
         enum_check("status", DocumentStatus),
         enum_check("contract_type", ContractType),
-        # Generating twice from the same inputs returns the same document.
-        UniqueConstraint("contract_id", "input_hash", name="uq_contract_documents_inputs"),
+        # Generating twice from the same inputs returns the same document. A superseded one
+        # does not count, so details changed back can be generated again (migration 0031).
+        Index(
+            "uq_contract_documents_inputs",
+            "contract_id",
+            "input_hash",
+            unique=True,
+            postgresql_where=text("status <> 'SUPERSEDED'"),
+        ),
+    )
+
+    reference: Mapped[str] = mapped_column(
+        String(20),
+        unique=True,
+        nullable=False,
+        server_default=text(
+            "('AG-' || to_char(now(), 'YYYY') || '-' "
+            "|| lpad(nextval('agreement_reference_seq')::text, 6, '0'))"
+        ),
     )
 
     contract_id: Mapped[uuid.UUID] = mapped_column(
@@ -158,7 +185,13 @@ class ContractDocument(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         ForeignKey("app_users.id", ondelete="SET NULL")
     )
     approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    approved_by: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("app_users.id", ondelete="SET NULL")
+    )
     sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    sent_by: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("app_users.id", ondelete="SET NULL")
+    )
     signed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     superseded_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
@@ -282,16 +315,21 @@ class BookingDocument(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     contract and never becomes a lease or membership through this record.
 
     The DOCX is stored once and never rewritten. Status moves GENERATED -> APPROVED ->
-    SIGNED by explicit administrator actions; SIGNED needs the uploaded signed copy (PDF).
+    (SENT_FOR_SIGNATURE ->) SIGNED by explicit administrator actions; SIGNED needs the
+    uploaded signed copy (PDF).
     A signed document is never replaced. The same file uploaded twice for a booking is the
     same document (unique by booking and SHA-256)."""
 
     __tablename__ = "booking_documents"
     __table_args__ = (
         CheckConstraint(
-            "status IN ('GENERATED', 'APPROVED', 'SIGNED', 'SUPERSEDED')", name="status_valid"
+            "status IN ('GENERATED', 'APPROVED', 'SENT_FOR_SIGNATURE', 'SIGNED', 'SUPERSEDED')",
+            name="status_valid",
         ),
-        CheckConstraint("agreement_type IN ('CONFERENCE_ROOM_USAGE')", name="agreement_type_valid"),
+        CheckConstraint(
+            "agreement_type IN ('CONFERENCE_ROOM_USAGE', 'SPACE_USAGE')",
+            name="agreement_type_valid",
+        ),
         CheckConstraint("size_bytes > 0", name="size_positive"),
         CheckConstraint("sha256 ~ '^[0-9a-f]{64}$'", name="sha256_hex"),
         CheckConstraint(
@@ -313,7 +351,7 @@ class BookingDocument(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         String(32), nullable=False, server_default="CONFERENCE_ROOM_USAGE"
     )
     status: Mapped[str] = mapped_column(
-        String(16), nullable=False, server_default=DocumentStatus.GENERATED.value
+        String(24), nullable=False, server_default=DocumentStatus.GENERATED.value
     )
     bucket: Mapped[str] = mapped_column(String(100), nullable=False)
     object_path: Mapped[str] = mapped_column(String(500), nullable=False, unique=True)
@@ -334,6 +372,11 @@ class BookingDocument(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     )
     approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     approved_by: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("app_users.id", ondelete="SET NULL")
+    )
+    # Given to the customer for signing (migration 0031).
+    sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    sent_by: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("app_users.id", ondelete="SET NULL")
     )
     signed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

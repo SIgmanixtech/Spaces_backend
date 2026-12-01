@@ -6,14 +6,15 @@ Accounts screens (BR-018, BR-019): a payment counts as paid only once VERIFIED; 
 payment reads as awaiting verification; a rejected one is never counted. Internal notes and
 reasons are not shown. Deposits are the amounts agreed in the customer's approved contracts
 (held, never netted against invoices, BR-030); nothing here says a deposit was received.
-No tax, due-date, late-fee or advance rule is applied or invented here.
+No due-date, late-fee or advance rule is applied or invented here; GST is as issued.
 """
 
 from __future__ import annotations
 
 import uuid
+from collections.abc import Callable
 
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session
 
 from app.core.errors import ConflictError, NotFoundError
@@ -29,6 +30,7 @@ from app.schemas.client_billing import (
     CustomerPayment,
 )
 from app.services.invoices import InvoiceService
+from app.storage import ObjectStorage
 
 # Issued invoices, and ones cancelled after being issued. A draft cancelled before it was
 # ever issued was never the customer's: it has no issued_by.
@@ -77,7 +79,9 @@ class CustomerBillingService:
         read.payments = self.payments(invoice_id=row.id)
         return read
 
-    def pdf(self, invoice_id: uuid.UUID) -> tuple[str, bytes]:
+    def pdf(
+        self, invoice_id: uuid.UUID, storage: Callable[[], ObjectStorage] | None = None
+    ) -> tuple[str, bytes]:
         """The customer's own issued invoice; 404 for anything else."""
         own = self.session.scalar(
             select(Invoice.id).where(
@@ -89,7 +93,7 @@ class CustomerBillingService:
         if own is None:
             raise NotFoundError("Invoice not found.")
         try:
-            return self.invoices_service.pdf(own)
+            return self.invoices_service.pdf(own, storage)
         except ConflictError:  # its reason is for the property team
             raise ConflictError(
                 "The PDF of this invoice is not ready yet. Contact the property team."
@@ -100,7 +104,7 @@ class CustomerBillingService:
         if not accounts:
             return []
         statement = (
-            select(Payment, Invoice.reference)
+            select(Payment, func.coalesce(Invoice.invoice_number, Invoice.reference))
             .join(Invoice, Invoice.id == Payment.invoice_id)
             .where(Payment.account_id.in_(accounts), VISIBLE)
             .order_by(Payment.paid_on.desc(), Payment.reference.desc())
@@ -146,6 +150,13 @@ class CustomerBillingService:
         return CustomerInvoice(
             id=read.id,
             reference=read.reference,
+            invoice_number=read.invoice_number,
+            gst_treatment=read.gst_treatment,
+            gst_rate=read.gst_rate,
+            taxable=read.taxable,
+            cgst=read.cgst,
+            sgst=read.sgst,
+            round_off=read.round_off,
             contract_reference=read.contract_reference,
             booking_reference=read.booking_reference,
             purpose=read.purpose,
