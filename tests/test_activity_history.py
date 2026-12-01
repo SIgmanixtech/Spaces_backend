@@ -42,6 +42,32 @@ def log(session: Session, **values: object) -> ActivityLog:
     return entry
 
 
+def test_steps_of_one_transaction_stay_in_order(db_session: Session) -> None:
+    from sqlalchemy import select
+
+    from app.models.activity import ActivityLog
+    from app.services.base import log_activity
+
+    for n in range(30):
+        log_activity(
+            db_session,
+            None,
+            action="step",
+            entity_type="bookings",
+            entity_id=None,
+            property_id=None,
+            message=f"Step {n}",
+        )
+    db_session.commit()
+    rows = db_session.execute(
+        select(ActivityLog.message, ActivityLog.created_at)
+        .where(ActivityLog.action == "step")
+        .order_by(ActivityLog.created_at)
+    ).all()
+    assert [m for m, _ in rows] == [f"Step {n}" for n in range(30)]
+    assert len({at for _, at in rows}) == 30
+
+
 def test_only_admins_read_the_history(client: TestClient, priya: TestClient) -> None:
     for who, status in ((client, 401), (priya, 403)):
         assert who.get(ACT).status_code == status

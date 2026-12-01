@@ -101,6 +101,84 @@ def test_0028_keeps_invoices_and_refuses_to_lose_automatic_ones(migrations: Conf
     assert current_revision() == "0028"
 
 
+def test_0029_keeps_properties_and_refuses_to_lose_their_details(migrations: Config) -> None:
+    command.downgrade(migrations, "0028")
+    dispose_engine()
+    with get_engine().begin() as connection:
+        before = connection.execute(
+            text(
+                "INSERT INTO properties (name, property_type, category, address, city, state,"
+                " postal_code) VALUES ('Old Hub', 'COMMERCIAL', 'OFFICE', '1 Road', 'Hyderabad',"
+                " 'Telangana', '500001') RETURNING id, name, address, postal_code"
+            )
+        ).one()
+    command.upgrade(migrations, "0029")
+    dispose_engine()
+    with get_engine().begin() as connection:
+        after = connection.execute(
+            text("SELECT id, name, address, postal_code, country, contact_phone FROM properties")
+        ).one()
+        assert tuple(after) == (*before, None, None)
+        connection.execute(text("UPDATE properties SET country = 'India'"))
+    with pytest.raises(RuntimeError, match="Cannot downgrade past 0029"):
+        command.downgrade(migrations, "0028")
+    dispose_engine()
+    assert current_revision() == "0029"
+    with get_engine().begin() as connection:
+        connection.execute(text("UPDATE properties SET country = NULL"))
+    command.downgrade(migrations, "0028")
+    dispose_engine()
+    assert current_revision() == "0028"
+
+
+def test_0030_keeps_contracts_and_refuses_to_lose_their_charges(migrations: Config) -> None:
+    command.downgrade(migrations, "0029")
+    dispose_engine()
+    with get_engine().begin() as connection:
+        property_id = connection.execute(
+            text(
+                "INSERT INTO properties (name, property_type, category, address, city, state,"
+                " postal_code) VALUES ('Hub', 'COMMERCIAL', 'OFFICE', '1 Road', 'Hyderabad',"
+                " 'Telangana', '500001') RETURNING id"
+            )
+        ).scalar_one()
+        tenant_id = connection.execute(
+            text("INSERT INTO tenants (name) VALUES ('Acme') RETURNING id")
+        ).scalar_one()
+        before = connection.execute(
+            text(
+                "INSERT INTO tenant_occupancies (tenant_id, property_id, start_date, monthly_rent)"
+                " VALUES (:t, :p, '2026-01-01', 12000) RETURNING id, reference, monthly_rent"
+            ),
+            {"t": tenant_id, "p": property_id},
+        ).one()
+    command.upgrade(migrations, "0030")
+    dispose_engine()
+    with get_engine().begin() as connection:
+        after = connection.execute(
+            text(
+                "SELECT id, reference, monthly_rent, maintenance_charge, billing_frequency,"
+                " gst_treatment, gst_rate FROM tenant_occupancies"
+            )
+        ).one()
+        assert tuple(after) == (*before, None, None, None, None)
+    for wrong in (
+        "gst_rate = 18",
+        "gst_treatment = 'ADDITIONAL'",
+        "gst_treatment = 'EXEMPT', gst_rate = 18",
+        "maintenance_charge = -1",
+        "billing_frequency = 'WEEKLY'",
+    ):
+        with pytest.raises(DBAPIError), get_engine().begin() as connection:
+            connection.execute(text(f"UPDATE tenant_occupancies SET {wrong}"))
+    with get_engine().begin() as connection:
+        connection.execute(text("UPDATE tenant_occupancies SET maintenance_charge = 500"))
+    with pytest.raises(RuntimeError, match="Cannot downgrade past 0030"):
+        command.downgrade(migrations, "0029")
+    dispose_engine()
+    assert current_revision() == "0030"
+
+
 def insert_legacy_data(connection: Connection) -> None:
     """Rows shaped exactly as revision 0001 stores them: no floors, no hierarchy."""
     property_id = connection.execute(

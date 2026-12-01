@@ -4,6 +4,7 @@ import os
 from functools import lru_cache
 from pathlib import Path
 from typing import Annotated, Literal
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 from pydantic import AnyHttpUrl, SecretStr, ValidationError, field_validator
@@ -55,6 +56,13 @@ class Settings(BaseSettings):
     supabase_jwt_secret: SecretStr | None = None
 
     cors_allowed_origins: Annotated[list[str], NoDecode] = []
+    # In production, addresses on a user's own computer (localhost) are dropped from the list
+    # above unless this is true. Meant only for a staging server used while developing.
+    cors_allow_localhost: bool = False
+    # The API documentation pages. Unset: on everywhere except production.
+    api_docs_enabled: bool | None = None
+    # Limits on requests made without signing in (app/core/rate_limit.py).
+    rate_limits_enabled: bool = True
     # The customer app's address. Links in Supabase emails (confirm sign-up, reset
     # password) send people back here; it must also be in Supabase's Redirect URLs.
     customer_app_url: AnyHttpUrl | None = None
@@ -134,6 +142,19 @@ class Settings(BaseSettings):
             if not origin.startswith(("http://", "https://")):
                 raise ValueError("each origin must start with http:// or https://")
         return value
+
+    @property
+    def allowed_origins(self) -> list[str]:
+        if not self.is_production or self.cors_allow_localhost:
+            return self.cors_allowed_origins
+        local = {"localhost", "127.0.0.1", "::1"}
+        return [o for o in self.cors_allowed_origins if urlsplit(o).hostname not in local]
+
+    @property
+    def show_api_docs(self) -> bool:
+        if self.api_docs_enabled is None:
+            return not self.is_production
+        return self.api_docs_enabled
 
     @property
     def is_production(self) -> bool:

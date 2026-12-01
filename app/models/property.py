@@ -5,7 +5,7 @@ from sqlalchemy import Boolean, CheckConstraint, ForeignKey, Integer, Numeric, S
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.base import Base
-from app.models.enums import PropertyStatus
+from app.models.enums import ManagementType, PropertyStatus
 from app.models.mixins import ArchivableMixin, TimestampMixin, UUIDPrimaryKeyMixin, enum_check
 
 
@@ -13,6 +13,8 @@ class Property(UUIDPrimaryKeyMixin, TimestampMixin, ArchivableMixin, Base):
     __tablename__ = "properties"
     __table_args__ = (
         enum_check("status", PropertyStatus),
+        enum_check("management_type", ManagementType),
+        CheckConstraint("land_area_sqft >= 0", name="land_area_sqft_non_negative"),
         CheckConstraint("latitude BETWEEN -90 AND 90", name="latitude_range"),
         CheckConstraint("longitude BETWEEN -180 AND 180", name="longitude_range"),
         CheckConstraint("floor_count >= 0", name="floor_count_non_negative"),
@@ -30,6 +32,21 @@ class Property(UUIDPrimaryKeyMixin, TimestampMixin, ArchivableMixin, Base):
     city: Mapped[str] = mapped_column(String(120), nullable=False, index=True)
     state: Mapped[str] = mapped_column(String(120), nullable=False)
     postal_code: Mapped[str] = mapped_column(String(20), nullable=False)
+    # Migration 0029. Rows made before it have no country until an admin enters one.
+    address_line2: Mapped[str | None] = mapped_column(String(300))
+    landmark: Mapped[str | None] = mapped_column(String(200))
+    locality: Mapped[str | None] = mapped_column(String(200))
+    area_name: Mapped[str | None] = mapped_column(String(200))
+    district: Mapped[str | None] = mapped_column(String(120))
+    country: Mapped[str | None] = mapped_column(String(100))
+    # Management, contact and notes are for administrators only: never in the client app.
+    management_type: Mapped[str | None] = mapped_column(String(32))
+    manager_name: Mapped[str | None] = mapped_column(String(200))
+    contact_name: Mapped[str | None] = mapped_column(String(200))
+    contact_phone: Mapped[str | None] = mapped_column(String(32))
+    contact_email: Mapped[str | None] = mapped_column(String(320))
+    internal_notes: Mapped[str | None] = mapped_column(Text)
+    land_area_sqft: Mapped[Decimal | None] = mapped_column(Numeric(12, 2))
     latitude: Mapped[Decimal | None] = mapped_column(Numeric(9, 6))
     longitude: Mapped[Decimal | None] = mapped_column(Numeric(9, 6))
     building_info: Mapped[str | None] = mapped_column(Text)

@@ -7,12 +7,13 @@ import uuid
 from datetime import datetime
 from typing import Annotated
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, Depends, Query
 
 from app.api.dependencies import AppSettings, DbSession, ListParams, OptionalCustomer
 from app.api.responses import NOT_FOUND, VALIDATION_ERROR, _error
 from app.api.v1.endpoints.files import StorageFactory
 from app.core.config import get_settings
+from app.core.rate_limit import limit_public, limit_search
 from app.models.enums import BillingPeriod, SpaceType
 from app.schemas.client import (
     Capabilities,
@@ -32,7 +33,12 @@ from app.services.amenities import AmenityService
 from app.services.catalogue import CatalogueService
 from app.services.search import SpaceSearch, customer_context
 
-router = APIRouter(prefix="/public", tags=["Public catalogue"], responses=VALIDATION_ERROR)
+router = APIRouter(
+    prefix="/public",
+    tags=["Public catalogue"],
+    responses=VALIDATION_ERROR,
+    dependencies=[Depends(limit_public)],
+)
 BAD_RANGE = {400: _error("The times are missing a time zone, out of order or too far apart.")}
 
 
@@ -133,6 +139,7 @@ def floor_availability(
     response_model=SearchResponse,
     responses=VALIDATION_ERROR,
     summary="Search spaces with a sentence",
+    dependencies=[Depends(limit_search)],
 )
 def space_search(
     body: SearchRequest,

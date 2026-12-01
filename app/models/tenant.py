@@ -22,7 +22,14 @@ from sqlalchemy.dialects.postgresql import JSONB, ExcludeConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.base import Base
-from app.models.enums import ContractCategory, ContractStatus, ContractType, TenantStatus
+from app.models.enums import (
+    BillingFrequency,
+    ContractCategory,
+    ContractStatus,
+    ContractType,
+    TaxTreatment,
+    TenantStatus,
+)
 from app.models.mixins import ArchivableMixin, TimestampMixin, UUIDPrimaryKeyMixin, enum_check
 
 contract_reference_seq = Sequence("contract_reference_seq", metadata=Base.metadata)
@@ -160,6 +167,20 @@ class TenantOccupancy(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         CheckConstraint(
             "tds_percent IS NULL OR (tds_percent >= 0 AND tds_percent <= 100)", name="tds_range"
         ),
+        # Migration 0030.
+        enum_check("billing_frequency", BillingFrequency),
+        enum_check("gst_treatment", TaxTreatment),
+        CheckConstraint(
+            "maintenance_charge IS NULL OR maintenance_charge >= 0",
+            name="maintenance_not_negative",
+        ),
+        CheckConstraint(
+            "gst_rate IS NULL OR (gst_rate >= 0 AND gst_rate <= 100)", name="gst_rate_range"
+        ),
+        CheckConstraint(
+            "(COALESCE(gst_treatment, 'EXEMPT') <> 'EXEMPT') = (gst_rate IS NOT NULL)",
+            name="gst_rate_with_treatment",
+        ),
         Index(
             "ix_tenant_occupancies_main_contract_id",
             "main_contract_id",
@@ -278,3 +299,10 @@ class TenantOccupancy(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     # the day of the month the fee is due, and the TDS the member deducts (empty: none).
     payment_due_day: Mapped[int | None] = mapped_column(SmallInteger)
     tds_percent: Mapped[Decimal | None] = mapped_column(Numeric(5, 2))
+    # Migration 0030. Maintenance is per month, apart from the rent; like the rent, a
+    # several-seat contract's is the sum of its rows. An empty frequency means monthly.
+    # GST is recorded as agreed and never calculated on an invoice (D6 is open).
+    maintenance_charge: Mapped[Decimal | None] = mapped_column(Numeric(12, 2))
+    billing_frequency: Mapped[str | None] = mapped_column(String(16))
+    gst_treatment: Mapped[str | None] = mapped_column(String(16))
+    gst_rate: Mapped[Decimal | None] = mapped_column(Numeric(5, 2))

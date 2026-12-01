@@ -90,6 +90,9 @@ class InvoiceRead(ReadSchema):
     automatic: Literal["MONTHLY", "BOOKING"] | None = Field(
         description="How the draft was made automatically; null when an admin made it."
     )
+    purpose: Literal["LEASE", "MAINTENANCE"] | None = Field(
+        description="For a contract's invoice that charges only rent or only maintenance."
+    )
     status: InvoiceStatus
     payment_state: Literal["UNPAID", "PARTLY_PAID", "PAID"] | None = Field(
         description="Issued invoices only; from verified payments."
@@ -121,7 +124,7 @@ class SkippedContract(ReadSchema):
 
 class MonthlyDraftsResult(ReadSchema):
     created: list[str] = Field(description="References of the new drafts.")
-    already_drafted: int = Field(description="Contracts whose draft was already made.")
+    already_drafted: int = Field(description="Drafts already made for the current periods.")
     skipped: list[SkippedContract] = Field(description="Not drafted, and why.")
 
 

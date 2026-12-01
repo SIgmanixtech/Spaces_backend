@@ -62,6 +62,7 @@ from app.services.contracts import group_members
 from app.services.coworking_terms import COWORKING_PLACEHOLDERS
 from app.services.coworking_terms import OPTIONAL as COWORKING_OPTIONAL
 from app.services.occupancy import business_today
+from app.services.property_address import full_address
 from app.storage import ObjectStorage, StorageError
 
 DOCX = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
@@ -192,7 +193,29 @@ COMMON_PLACEHOLDERS = {
     "contract.government_order_reference": "Government order reference",
     "contract.vehicle_registration": "Vehicle registration (Parking)",
     "contract.main_contract_reference": "Main contract reference (linked Parking)",
+    # 1 Dec 2026 (migration 0030), as recorded on the contract.
+    "pricing.maintenance": "Monthly maintenance charge",
+    "pricing.maintenance_words": "Monthly maintenance charge in words",
+    "contract.billing_frequency": "Billing frequency",
+    "contract.gst": "GST, as agreed",
 }
+FREQUENCY_LABEL = {
+    "MONTHLY": "Monthly",
+    "QUARTERLY": "Quarterly",
+    "HALF_YEARLY": "Half-yearly",
+    "YEARLY": "Yearly",
+}
+
+
+def gst_text(treatment: str | None, rate: Any) -> str | None:
+    if treatment == "EXEMPT":
+        return "No GST"
+    if treatment is None or rate is None:
+        return None
+    how = "included in the price" if treatment == "INCLUDED" else "added to the price"
+    return f"{Decimal(rate).normalize():f}% GST, {how}"
+
+
 CATEGORY_LABEL = {
     "SPACE": "Space",
     "OFFICE": "Office",
@@ -1205,11 +1228,7 @@ class AgreementService:
         )
         booking = self.session.get(Booking, contract.booking_id) if contract.booking_id else None
         tenant = self.session.get(Tenant, contract.tenant_id)
-        address = (
-            ", ".join(p for p in (prop.address, prop.city, prop.state, prop.postal_code) if p)
-            if prop
-            else None
-        )
+        address = full_address(prop)
         members = group_members(self.session, contract)
         seat_names = (
             [
@@ -1243,7 +1262,13 @@ class AgreementService:
             )
             if p
         )
+        charges = [m.maintenance_charge for m in members if m.maintenance_charge is not None]
+        maintenance = sum(charges) if charges else None
         facts: dict[str, Any] = {
+            "pricing.maintenance": _money(maintenance),  # type: ignore[arg-type]
+            "pricing.maintenance_words": _words(maintenance),  # type: ignore[arg-type]
+            "contract.billing_frequency": FREQUENCY_LABEL[contract.billing_frequency or "MONTHLY"],
+            "contract.gst": gst_text(contract.gst_treatment, contract.gst_rate),
             "contract.reference": contract.reference,
             "contract.type": TYPE_LABEL[contract_type],
             "contract.start_date": _day(contract.start_date),

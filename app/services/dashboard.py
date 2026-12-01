@@ -154,7 +154,7 @@ def recent_activity(session: Session, limit: int) -> list[ActivityEntry]:
     rows = session.execute(
         select(ActivityLog, Property.name)
         .outerjoin(Property, Property.id == ActivityLog.property_id)
-        .order_by(ActivityLog.created_at.desc(), ActivityLog.id)
+        .order_by(ActivityLog.created_at.desc(), ActivityLog.id.desc())
         .limit(limit)
     ).all()
     return [

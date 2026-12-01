@@ -1,0 +1,137 @@
+{
+  "name": {
+    "required": true,
+    "maxLength": 200
+  },
+  "code": {
+    "required": false,
+    "maxLength": 50
+  },
+  "property_type": {
+    "required": true,
+    "maxLength": 50
+  },
+  "category": {
+    "required": true,
+    "maxLength": 50
+  },
+  "description": {
+    "required": false
+  },
+  "address": {
+    "required": true,
+    "maxLength": 500
+  },
+  "address_line2": {
+    "required": false,
+    "maxLength": 300
+  },
+  "landmark": {
+    "required": false,
+    "maxLength": 200
+  },
+  "locality": {
+    "required": false,
+    "maxLength": 200
+  },
+  "area_name": {
+    "required": false,
+    "maxLength": 200
+  },
+  "city": {
+    "required": true,
+    "maxLength": 120
+  },
+  "district": {
+    "required": false,
+    "maxLength": 120
+  },
+  "state": {
+    "required": true,
+    "maxLength": 120
+  },
+  "country": {
+    "required": true,
+    "maxLength": 100
+  },
+  "postal_code": {
+    "required": true,
+    "maxLength": 20
+  },
+  "latitude": {
+    "required": false,
+    "minimum": -90,
+    "maximum": 90
+  },
+  "longitude": {
+    "required": false,
+    "minimum": -180,
+    "maximum": 180
+  },
+  "building_info": {
+    "required": false
+  },
+  "floor_count": {
+    "required": false,
+    "minimum": 0
+  },
+  "capacity": {
+    "required": false,
+    "minimum": 0
+  },
+  "area_sqft": {
+    "required": false,
+    "minimum": 0
+  },
+  "management_type": {
+    "required": false,
+    "enum": [
+      "OWNED",
+      "LEASED",
+      "MANAGED",
+      "JOINT_VENTURE"
+    ]
+  },
+  "manager_name": {
+    "required": false,
+    "maxLength": 200
+  },
+  "contact_name": {
+    "required": false,
+    "maxLength": 200
+  },
+  "contact_phone": {
+    "required": false,
+    "pattern": "^\\+?[0-9 ()-]{7,20}$"
+  },
+  "contact_email": {
+    "required": false,
+    "format": "email"
+  },
+  "internal_notes": {
+    "required": false,
+    "maxLength": 5000
+  },
+  "land_area_sqft": {
+    "required": false,
+    "minimum": 0
+  },
+  "company_profile_id": {
+    "required": false,
+    "format": "uuid"
+  },
+  "availability_notes": {
+    "required": false
+  },
+  "status": {
+    "required": false,
+    "enum": [
+      "ACTIVE",
+      "INACTIVE",
+      "UNDER_MAINTENANCE"
+    ]
+  },
+  "is_published": {
+    "required": false
+  }
+}

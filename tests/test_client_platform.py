@@ -53,6 +53,7 @@ def test_codes_are_unique(api: TestClient) -> None:
             "city": "Pune",
             "state": "MH",
             "postal_code": "411001",
+            "country": "India",
         },
     )
     assert refused.status_code == 409

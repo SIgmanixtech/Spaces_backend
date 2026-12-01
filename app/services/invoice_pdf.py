@@ -189,6 +189,9 @@ def render(read: InvoiceRead, details: dict[str, Any]) -> bytes:
         same = read.period_start == read.period_end
         period = _day(read.period_start) + ("" if same else f" to {_day(read.period_end)}")
         meta.append(_p(f"Period: {period}", RIGHT))
+    if read.purpose:
+        what = "Lease" if read.purpose == "LEASE" else "Maintenance"
+        meta.append(_p(f"For: {what}", RIGHT))
     if read.contract_reference:
         meta.append(_p(f"Contract: {read.contract_reference}", RIGHT))
     if read.booking_reference:

@@ -40,6 +40,15 @@ class PropertyStatus(StrEnum):
     UNDER_MAINTENANCE = "UNDER_MAINTENANCE"
 
 
+class ManagementType(StrEnum):
+    """How the company holds a property."""
+
+    OWNED = "OWNED"
+    LEASED = "LEASED"
+    MANAGED = "MANAGED"
+    JOINT_VENTURE = "JOINT_VENTURE"
+
+
 class LayoutStatus(StrEnum):
     DRAFT = "DRAFT"
     ACTIVE = "ACTIVE"
@@ -412,6 +421,15 @@ class MetaLeadStatus(StrEnum):
     RECEIVED = "RECEIVED"
     IMPORTED = "IMPORTED"
     FAILED = "FAILED"
+
+
+class BillingFrequency(StrEnum):
+    """How often a contract is invoiced. Amounts are always agreed per month."""
+
+    MONTHLY = "MONTHLY"
+    QUARTERLY = "QUARTERLY"
+    HALF_YEARLY = "HALF_YEARLY"
+    YEARLY = "YEARLY"
 
 
 class ChargeCategory(StrEnum):

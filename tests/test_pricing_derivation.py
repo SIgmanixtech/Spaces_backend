@@ -357,6 +357,7 @@ def test_create_property_prices_each_level_and_approved_estimates_are_bookable(
             "city": "Hyderabad",
             "state": "Telangana",
             "postal_code": "500081",
+            "country": "India",
         },
         "buildings": [{"ref": "bA", "name": "Building A"}],
         "floors": [

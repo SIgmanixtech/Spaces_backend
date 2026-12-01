@@ -3,14 +3,18 @@
 Nothing here issues an invoice: an admin checks every draft and issues it. No amount is
 invented, and no GST is calculated (D6 stays open); a draft's notes say what to check.
 
-Monthly, one draft per ACTIVE contract for the contract month that includes today:
+Monthly, for each ACTIVE contract and the billing period that includes today: one draft for
+the lease and, when the contract has a maintenance charge, another for maintenance (owner
+request of 1 Dec 2026). They are separate invoices, each with its own number:
 - Months run from the contract's start date, like the first invoice (15 Nov - 14 Dec).
-  A several-seat contract is one draft.
-- The amount is the agreed monthly rent, as one Space Fee line. A contract that covers
-  only part of the month gets no amount (there is no proration rule); an admin enters it.
-- Never twice for the same month: a unique key names the contract and month, also once
-  cancelled. A month that another invoice may already charge for (a Space Fee, or no
-  lines yet) is skipped and reported.
+  A quarterly, half-yearly or yearly contract has periods of 3, 6 or 12 of them. The
+  seats of a several-seat contract are billed together.
+- The amount is the agreed monthly amount times the months in the period, as one Space
+  Fee or Maintenance Fee line. A contract that covers only part of the period gets no
+  amount (there is no proration rule); an admin enters it.
+- Never twice for the same period: a unique key names the contract, the period's start and
+  which of the two it is, also once cancelled. A period that another invoice may already
+  charge the same fee for (or one with no lines yet) is skipped and reported.
 
 Booking, one draft per confirmed booking, made in the same transaction:
 - Space Fee (rent and additional charges) and Maintenance Fee lines from the booking's
@@ -26,11 +30,13 @@ from __future__ import annotations
 
 import logging
 import uuid
+from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import exists, func, or_, select, update
+from sqlalchemy import and_, exists, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
@@ -39,7 +45,13 @@ from app.core.config import get_settings
 from app.core.errors import AppError
 from app.models.account import Account
 from app.models.booking import Booking
-from app.models.enums import BookingStatus, ChargeCategory, ContractStatus, InvoiceStatus
+from app.models.enums import (
+    BookingStatus,
+    ChargeCategory,
+    ContractStatus,
+    InvoiceStatus,
+    TaxTreatment,
+)
 from app.models.invoice import Invoice, InvoiceLine
 from app.models.space import Space
 from app.models.tenant import Tenant, TenantOccupancy
@@ -235,12 +247,37 @@ def booking_changed(session: Session, actor: AppUser | None, booking: Booking, w
 # --- monthly ----------------------------------------------------------------------------
 
 
-def contract_month(anchor: date, on: date) -> tuple[date, date]:
-    """The month, counted from ``anchor``, that includes ``on`` (both days inclusive)."""
+# Months in a billing period. Amounts on contracts are always per month.
+PERIOD_MONTHS = {None: 1, "MONTHLY": 1, "QUARTERLY": 3, "HALF_YEARLY": 6, "YEARLY": 12}
+
+
+@dataclass(frozen=True)
+class Kind:
+    """One of a contract's two invoices. The lease keeps the key drafts had before there
+    were two, so a month already drafted is never drafted again."""
+
+    key: str
+    category: ChargeCategory
+    label: str
+
+
+LEASE = Kind("MONTHLY", ChargeCategory.SPACE_FEE, "Space Fee")
+MAINTENANCE = Kind("MAINT", ChargeCategory.MAINTENANCE_FEE, "Maintenance Fee")
+
+
+def contract_month(anchor: date, on: date, months: int = 1) -> tuple[date, date]:
+    """The period of ``months`` months, counted from ``anchor``, that includes ``on`` (both
+    days inclusive)."""
     n = (on.year - anchor.year) * 12 + on.month - anchor.month
     if add_months(anchor, n) > on:
         n -= 1
-    return add_months(anchor, n), add_months(anchor, n + 1) - timedelta(days=1)
+    n -= n % months
+    return add_months(anchor, n), add_months(anchor, n + months) - timedelta(days=1)
+
+
+def agreed_maintenance(members: Sequence[TenantOccupancy]) -> Decimal:
+    """Per month, for every seat together; 0 when none is agreed."""
+    return sum((m.maintenance_charge for m in members if m.maintenance_charge), Decimal(0))
 
 
 def last_maintenance(
@@ -276,9 +313,12 @@ def _may_charge(
     contract_ids: list[uuid.UUID],
     start: date,
     end: date,
+    kind: Kind,
 ) -> Invoice | None:
-    """Another invoice that may already charge this contract for part of these dates. One
-    without a period counts on its date; one without a contract may be for any of them."""
+    """Another invoice that may already charge this contract this fee for part of these
+    dates. One without a period counts on its date; one without a contract may be for any
+    of them; one with no lines yet may become either kind, unless it is the automatic
+    draft of the other kind."""
     first = func.coalesce(Invoice.period_start, Invoice.invoice_date)
     last = func.coalesce(Invoice.period_end, Invoice.period_start, Invoice.invoice_date)
     has_line = exists().where(InvoiceLine.invoice_id == Invoice.id)
@@ -291,7 +331,16 @@ def _may_charge(
             or_(Invoice.contract_id.in_(contract_ids), Invoice.contract_id.is_(None)),
             first <= end,
             last >= start,
-            or_(has_line.where(InvoiceLine.category == ChargeCategory.SPACE_FEE), ~has_line),
+            or_(
+                has_line.where(InvoiceLine.category == kind.category),
+                and_(
+                    ~has_line,
+                    or_(
+                        Invoice.auto_key.is_(None),
+                        Invoice.auto_key.startswith(f"{kind.key}:"),
+                    ),
+                ),
+            ),
         )
         .order_by(Invoice.created_at)
         .limit(1)
@@ -357,7 +406,10 @@ class MonthlyDrafts:
         agreed = [c for c in rows if c.status in (ContractStatus.ACTIVE, ContractStatus.TERMINATED)]
         if not agreed:
             return
-        start, end = contract_month(min(c.start_date for c in agreed), on)
+        # Every seat has the same frequency; an active one has the current one.
+        current = next((c for c in agreed if c.status == ContractStatus.ACTIVE), agreed[0])
+        months = PERIOD_MONTHS[current.billing_frequency]
+        start, end = contract_month(min(c.start_date for c in agreed), on, months)
         members = [
             c
             for c in rows
@@ -379,61 +431,94 @@ class MonthlyDrafts:
                 )
             )
 
-        auto_key = f"MONTHLY:{key}:{start.isoformat()}"
+        rents = [c.monthly_rent for c in members if c.monthly_rent is not None]
+        rent = sum(rents, Decimal(0)) if len(rents) == len(members) else Decimal(0)
+        maintenance = agreed_maintenance(members)
+        for kind, monthly in ((LEASE, rent), (MAINTENANCE, maintenance)):
+            if kind is MAINTENANCE and monthly <= 0:
+                continue  # none agreed
+            reason = self._draft(
+                kind, monthly, maintenance, key, rows, members, start, end, months, result
+            )
+            if reason:
+                skip(f"{kind.label}: {reason}")
+
+    def _draft(
+        self,
+        kind: Kind,
+        monthly: Decimal,
+        maintenance: Decimal,
+        key: uuid.UUID,
+        rows: list[TenantOccupancy],
+        members: list[TenantOccupancy],
+        start: date,
+        end: date,
+        months: int,
+        result: MonthlyDraftsResult,
+    ) -> str | None:
+        """One of the contract's drafts, or why it was not made."""
+        first = members[0]
+        dates = f"{start:%d %b %Y} to {end:%d %b %Y}"
+        auto_key = f"{kind.key}:{key}:{start.isoformat()}"
         made = self.session.scalar(select(Invoice).where(Invoice.auto_key == auto_key))
         if made is not None:
-            if made.status == InvoiceStatus.CANCELLED:
-                skip(
-                    f"{made.reference} for this month was cancelled, so it is not drafted "
-                    "again. Use New invoice if it is still needed."
-                )
-            else:
+            if made.status != InvoiceStatus.CANCELLED:
                 result.already_drafted += 1
-            return
-        rents = [c.monthly_rent for c in members if c.monthly_rent is not None]
-        total = sum(rents, Decimal(0))
-        if len(rents) != len(members) or total <= 0:
-            return skip("It has no agreed monthly rent.")
+                return None
+            return (
+                f"{made.reference} for {dates} was cancelled, so it is not drafted again. "
+                "Use New invoice if it is still needed."
+            )
+        if monthly <= 0:
+            return "it has no agreed monthly rent."
         if len({c.currency for c in members}) > 1:
-            return skip("Its seats use different currencies.")
+            return "its seats use different currencies."
         account_id = open_account(
             self.session, self.actor, first.tenant_id, f"contract {first.reference} is active."
         )
         ids = [c.id for c in rows]
-        other = _may_charge(self.session, account_id, ids, start, end)
+        other = _may_charge(self.session, account_id, ids, start, end, kind)
         if other is not None:
-            return skip(
-                f"{other.reference} may already charge for {start:%d %b %Y} to {end:%d %b %Y}."
-            )
+            return f"{other.reference} may already charge for {dates}."
 
-        notes = [
-            f"Made automatically for contract {first.reference}. Check it, then issue.",
-            "The amount is the contract's agreed monthly rent. Check whether that already "
-            "includes maintenance or GST.",
-        ]
+        amount = monthly * months
+        times = f" ({months} months at {first.currency} {monthly})" if months > 1 else ""
+        notes = [f"Made automatically for contract {first.reference}. Check it, then issue."]
         whole = all(
             c.start_date <= start and (c.end_date is None or c.end_date >= end) for c in members
         )
         lines: list[Line] = []
         if whole:
-            what = f"Space Fee, contract {first.reference}"
-            if len(members) > 1:
-                what += f" ({len(members)} spaces)"
-            lines.append(
-                (ChargeCategory.SPACE_FEE, f"{what}, {start:%d %b %Y} to {end:%d %b %Y}", total)
-            )
+            seats = f" ({len(members)} spaces)" if len(members) > 1 else ""
+            what = f"{kind.label}, contract {first.reference}{seats}, {dates}{times}"
+            lines.append((kind.category, what, amount))
+            notes.append(f"The amount is the contract's agreed amount for {dates}{times}.")
         else:
-            notes[1] = (
-                "The contract covers only part of this month, and there is no rule for part "
-                f"months, so no amount was added. The full monthly rent is {first.currency} "
-                f"{total}. Enter the agreed amount."
-            )
-        maintenance = last_maintenance(self.session, ids, start, first.currency)
-        if maintenance is not None:
+            period = "month" if months == 1 else f"{months}-month period"
             notes.append(
-                f"{maintenance[0]} also charged {first.currency} {maintenance[1]} for "
-                "maintenance. It is not on this draft: add the suggestion if it applies."
+                f"The contract covers only part of this {period}, and there is no rule for "
+                f"that, so no amount was added. The full amount is {first.currency} {amount}. "
+                "Enter the agreed amount."
             )
+        if kind is MAINTENANCE:
+            notes.append("The rent has its own invoice.")
+        elif maintenance > 0:
+            notes.append("Maintenance has its own invoice. Check the rent does not include it.")
+        else:
+            notes.append("Check whether the rent already includes maintenance.")
+            last = last_maintenance(self.session, ids, start, first.currency)
+            if last is not None:
+                notes.append(
+                    f"{last[0]} also charged {first.currency} {last[1]} for maintenance, but "
+                    "the contract has no maintenance charge. Add one, or add the suggestion if "
+                    "it applies."
+                )
+        if first.gst_treatment == TaxTreatment.ADDITIONAL:
+            notes.append(f"The contract adds {first.gst_rate}% GST. It is NOT on this draft.")
+        elif first.gst_treatment == TaxTreatment.INCLUDED:
+            notes.append(f"By the contract, the price includes {first.gst_rate}% GST.")
+        elif first.gst_treatment is None:
+            notes.append("The contract does not say whether GST applies.")
         today = business_today()
         due = None
         if first.payment_due_day is not None:
@@ -442,7 +527,7 @@ class MonthlyDrafts:
                 due = add_months(due, 1)
             if due < today:
                 due = None
-                notes.append("This month's agreed due date has passed. Enter a due date.")
+                notes.append("This period's agreed due date has passed. Enter a due date.")
         invoice = Invoice(
             account_id=account_id,
             contract_id=first.id,
@@ -459,9 +544,10 @@ class MonthlyDrafts:
             self.actor,
             invoice,
             lines,
-            f"automatically for contract {first.reference}, {start:%d %b %Y} to {end:%d %b %Y}",
+            f"automatically for contract {first.reference}, {kind.label}, {dates}",
         )
         result.created.append(invoice.reference)
+        return None
 
 
 def run_monthly_drafts() -> MonthlyDraftsResult:

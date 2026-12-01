@@ -5,10 +5,29 @@ from typing import ClassVar, Literal, Self
 
 from pydantic import Field, model_validator
 
-from app.models.enums import ContractCategory, ContractType, DocumentStatus
+from app.models.enums import (
+    BillingFrequency,
+    ContractCategory,
+    ContractType,
+    DocumentStatus,
+    TaxTreatment,
+)
 from app.schemas.common import ConflictDetail, InputSchema, ReadSchema, UpdateSchema
 
 ContractState = Literal["PENDING", "ACTIVE", "EXPIRED", "CANCELLED", "TERMINATED"]
+ContractStage = Literal[
+    "DRAFT",
+    "GENERATED",
+    "APPROVED",
+    "SENT_FOR_SIGNATURE",
+    "SIGNED",
+    "ACTIVE",
+    "EXPIRING",
+    "EXPIRED",
+    "SUPERSEDED",
+    "TERMINATED",
+    "CANCELLED",
+]
 
 
 class CategoryFields(InputSchema):
@@ -53,6 +72,20 @@ class CategoryFields(InputSchema):
         decimal_places=2,
         description="TDS the member deducts, per agreement. Empty: no TDS.",
     )
+    billing_frequency: BillingFrequency | None = Field(
+        default=None, description="How often it is invoiced. Empty: monthly."
+    )
+    gst_treatment: TaxTreatment | None = Field(
+        default=None, description="As agreed. Recorded only: no invoice calculates GST."
+    )
+    gst_rate: Decimal | None = Field(
+        default=None,
+        ge=0,
+        le=100,
+        max_digits=5,
+        decimal_places=2,
+        description="Required when GST is INCLUDED or ADDITIONAL, and only then.",
+    )
 
 
 class ContractCreate(CategoryFields):
@@ -68,6 +101,7 @@ class ContractCreate(CategoryFields):
         default=None, description="Last day held, inclusive. Null means ongoing."
     )
     monthly_rent: Decimal | None = Field(default=None, ge=0, max_digits=12, decimal_places=2)
+    maintenance_charge: Decimal | None = Field(default=None, ge=0, max_digits=12, decimal_places=2)
     security_deposit: Decimal | None = Field(default=None, ge=0, max_digits=12, decimal_places=2)
     currency: str = Field(default="INR", min_length=3, max_length=3, pattern="^[A-Z]{3}$")
     terms: str | None = Field(default=None, max_length=20_000)
@@ -91,6 +125,7 @@ class ContractUpdate(UpdateSchema):
     required_fields: ClassVar[frozenset[str]] = frozenset({"currency", "start_date"})
 
     monthly_rent: Decimal | None = Field(default=None, ge=0, max_digits=12, decimal_places=2)
+    maintenance_charge: Decimal | None = Field(default=None, ge=0, max_digits=12, decimal_places=2)
     security_deposit: Decimal | None = Field(default=None, ge=0, max_digits=12, decimal_places=2)
     currency: str | None = Field(default=None, min_length=3, max_length=3, pattern="^[A-Z]{3}$")
     terms: str | None = Field(default=None, max_length=20_000)
@@ -113,6 +148,9 @@ class ContractUpdate(UpdateSchema):
     notice_period: str | None = Field(default=None, max_length=100)
     payment_due_day: int | None = Field(default=None, ge=1, le=28)
     tds_percent: Decimal | None = Field(default=None, ge=0, le=100, max_digits=5, decimal_places=2)
+    billing_frequency: BillingFrequency | None = None
+    gst_treatment: TaxTreatment | None = None
+    gst_rate: Decimal | None = Field(default=None, ge=0, le=100, max_digits=5, decimal_places=2)
 
 
 class ContractCancel(InputSchema):
@@ -160,6 +198,7 @@ class ContractRenew(InputSchema):
         "Null: ongoing (not for Commercial or Government).",
     )
     monthly_rent: Decimal | None = Field(default=None, ge=0, max_digits=12, decimal_places=2)
+    maintenance_charge: Decimal | None = Field(default=None, ge=0, max_digits=12, decimal_places=2)
     security_deposit: Decimal | None = Field(default=None, ge=0, max_digits=12, decimal_places=2)
     terms: str | None = Field(default=None, max_length=20_000)
     notes: str | None = Field(default=None, max_length=2000)
@@ -178,12 +217,18 @@ class BookingConvert(CategoryFields):
     start_date: date | None = None
     end_date: date | None = None
     monthly_rent: Decimal | None = Field(default=None, ge=0, max_digits=12, decimal_places=2)
+    maintenance_charge: Decimal | None = Field(default=None, ge=0, max_digits=12, decimal_places=2)
     security_deposit: Decimal | None = Field(default=None, ge=0, max_digits=12, decimal_places=2)
     notes: str | None = Field(default=None, max_length=2000)
 
 
 class PricingSuggestion(ReadSchema):
-    monthly_rent: Decimal | None
+    monthly_rent: Decimal | None = Field(
+        description="Rent and additional charges, without maintenance or added GST."
+    )
+    maintenance_charge: Decimal | None
+    gst_treatment: TaxTreatment | None
+    gst_rate: Decimal | None
     security_deposit: Decimal | None
 
 
@@ -207,6 +252,11 @@ class ContractRead(ReadSchema):
     )
     status: ContractState = Field(
         description="EXPIRED is an ACTIVE contract whose last day has passed."
+    )
+    stage: ContractStage = Field(
+        description="Where the contract stands, worked out from its status, dates, agreement "
+        "and renewal; never set directly. EXPIRING: it ends within 60 days and no renewal is "
+        "active. SUPERSEDED: it has ended and an active renewal replaced it."
     )
     holds_inventory: bool = Field(
         description="Whether the contract holds its dates (ACTIVE, EXPIRED or TERMINATED)."
@@ -268,6 +318,10 @@ class ContractRead(ReadSchema):
     notice_period: str | None = None
     payment_due_day: int | None = None
     tds_percent: Decimal | None = None
+    maintenance_charge: Decimal | None = None
+    billing_frequency: BillingFrequency | None = None
+    gst_treatment: TaxTreatment | None = None
+    gst_rate: Decimal | None = None
     booking_id: uuid.UUID | None = None
     missing_for_approval: list[str] = Field(
         default_factory=list,

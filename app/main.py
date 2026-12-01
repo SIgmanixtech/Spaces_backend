@@ -13,7 +13,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app import __version__
 from app.api.v1.router import admin_root, api_router, client_root
-from app.core.config import get_settings
+from app.core.config import Settings, get_settings
 from app.core.errors import error_response, register_exception_handlers
 from app.core.logging import configure_logging, request_id_ctx
 from app.db.session import dispose_engine
@@ -63,6 +63,22 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     dispose_engine()
 
 
+def security_headers(settings: Settings) -> dict[str, str]:
+    """For every response. The API only answers with data and files, so a browser never
+    needs to run or frame anything from it. The documentation pages load their own
+    scripts, so the strictest rule is left out while they are on."""
+    headers = {
+        "X-Content-Type-Options": "nosniff",
+        "X-Frame-Options": "DENY",
+        "Referrer-Policy": "no-referrer",
+    }
+    if not settings.show_api_docs:
+        headers["Content-Security-Policy"] = "default-src 'none'; frame-ancestors 'none'"
+    if settings.is_production:
+        headers["Strict-Transport-Security"] = "max-age=31536000"
+    return headers
+
+
 def create_app() -> FastAPI:
     # Raises ConfigurationError naming every missing/invalid setting.
     settings = get_settings()
@@ -75,11 +91,13 @@ def create_app() -> FastAPI:
         title="SIGMANIX SPACES API",
         description="Property management backend (Phase 1: Property module).",
         version=__version__,
-        openapi_url=f"{API_V1_PREFIX}/openapi.json",
-        docs_url="/docs",
-        redoc_url="/redoc",
+        openapi_url=f"{API_V1_PREFIX}/openapi.json" if settings.show_api_docs else None,
+        docs_url="/docs" if settings.show_api_docs else None,
+        redoc_url="/redoc" if settings.show_api_docs else None,
         lifespan=lifespan,
     )
+
+    always = security_headers(settings)
 
     @app.middleware("http")
     async def request_context(
@@ -96,6 +114,8 @@ def create_app() -> FastAPI:
                 logger.exception("Unhandled error")
                 response = error_response(500, "internal_error", "An unexpected error occurred.")
             response.headers["X-Request-ID"] = request_id
+            for name, value in always.items():
+                response.headers.setdefault(name, value)
             # Path only: query strings and headers may carry personal data or tokens.
             logger.info(
                 "request",
@@ -115,11 +135,11 @@ def create_app() -> FastAPI:
     # Added last so it wraps everything, including error responses.
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=settings.cors_allowed_origins,
+        allow_origins=settings.allowed_origins,
         allow_credentials=True,
         allow_methods=["GET", "POST", "PATCH", "PUT", "DELETE", "OPTIONS"],
         allow_headers=["Authorization", "Content-Type", "Accept"],
-        expose_headers=["X-Request-ID"],
+        expose_headers=["X-Request-ID", "Retry-After"],
         max_age=600,
     )
 

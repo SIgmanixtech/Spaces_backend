@@ -140,9 +140,14 @@ def test_the_preview_takes_the_spaces_own_pricing_and_works_out_the_month(
     assert (invoice["period_start"], invoice["period_end"]) == ("2030-03-15", "2030-04-14")
     assert [(line["category"], float(line["amount"])) for line in invoice["lines"]] == [
         ("SPACE_FEE", 115_500),
+    ]
+    assert float(invoice["total"]) == 115_500
+    # Maintenance has an invoice of its own (1 Dec 2026).
+    other = q["maintenance_invoice"]
+    assert (other["period_start"], other["period_end"]) == ("2030-03-15", "2030-04-14")
+    assert [(line["category"], float(line["amount"])) for line in other["lines"]] == [
         ("MAINTENANCE_FEE", 9_900),
     ]
-    assert float(invoice["total"]) == 125_400
 
 
 def test_adding_a_tenant_with_a_space_makes_the_contract_account_and_a_draft_invoice(
@@ -161,10 +166,15 @@ def test_adding_a_tenant_with_a_space_makes_the_contract_account_and_a_draft_inv
         select(InvoiceLine).where(InvoiceLine.invoice_id == uuid.UUID(invoice["id"]))
     ).all()
     assert sorted((line.category, float(line.amount)) for line in lines) == [
-        ("MAINTENANCE_FEE", 9_900.0),
         ("SPACE_FEE", 115_500.0),
     ]
-    assert float(invoice["total"]) == 125_400
+    other = made["maintenance_invoice"]
+    assert (invoice["purpose"], other["purpose"]) == ("LEASE", "MAINTENANCE")
+    assert (float(invoice["total"]), float(other["total"])) == (115_500, 9_900)
+    assert other["status"] == "DRAFT" and other["reference"] != invoice["reference"]
+    # The contract keeps the maintenance and the price's GST, for the months after.
+    assert float(contract["maintenance_charge"]) == 9_900
+    assert (contract["gst_treatment"], float(contract["gst_rate"])) == ("ADDITIONAL", 18)
     account = db_session.scalar(select(Account).where(Account.tenant_id == uuid.UUID(tenant["id"])))
     assert account is not None and str(account.id) == invoice["account_id"]
     # The space is the tenant's from the start date (an upcoming occupancy).
@@ -182,7 +192,8 @@ def test_retrying_returns_the_same_records_and_never_a_second_invoice(
     )
     assert again["contract"]["id"] == first["contract"]["id"]
     assert again["invoice"]["id"] == first["invoice"]["id"]
-    assert db_session.scalar(select(func.count()).select_from(Invoice)) == 1
+    assert again["maintenance_invoice"]["id"] == first["maintenance_invoice"]["id"]
+    assert db_session.scalar(select(func.count()).select_from(Invoice)) == 2  # one of each
     assert db_session.scalar(select(func.count()).select_from(TenantOccupancy)) == 1
     assert db_session.scalar(select(func.count()).select_from(Tenant)) == 1
 

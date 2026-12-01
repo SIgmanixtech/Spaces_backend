@@ -25,6 +25,7 @@ from zoneinfo import ZoneInfo
 
 from app.services.amount_words import rupees_in_words
 from app.services.coworking_terms import money
+from app.services.property_address import full_address
 
 IST = ZoneInfo("Asia/Kolkata")
 CENT = Decimal("0.01")
@@ -255,11 +256,7 @@ def booking_values(
         if space is not None
         else None
     )
-    address = (
-        ", ".join(p for p in (prop.address, prop.city, prop.state, prop.postal_code) if p)
-        if prop
-        else None
-    )
+    address = full_address(prop)
     hours = duration(booking.start_at, booking.end_at)
     fee_sentence = None
     if fee and lines:

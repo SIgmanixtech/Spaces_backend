@@ -148,6 +148,7 @@ class CustomerBillingService:
             reference=read.reference,
             contract_reference=read.contract_reference,
             booking_reference=read.booking_reference,
+            purpose=read.purpose,
             status=read.status,
             payment_state=read.payment_state,
             invoice_date=read.invoice_date,

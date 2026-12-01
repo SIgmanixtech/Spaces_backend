@@ -44,6 +44,7 @@ os.environ.update(
     {
         "APP_ENV": "test",
         "LOG_LEVEL": "WARNING",
+        "RATE_LIMITS_ENABLED": "false",
         "DATABASE_URL": TEST_DATABASE_URL or UNREACHABLE_DATABASE_URL,
         "SUPABASE_URL": "http://supabase.test",
         "CORS_ALLOWED_ORIGINS": TEST_ORIGIN,

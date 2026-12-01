@@ -52,6 +52,7 @@ from app.models.enums import (
     PropertyStatus,
     SpaceOperationalStatus,
     SpaceType,
+    TaxTreatment,
 )
 from app.models.property import Property
 from app.models.space import Space
@@ -93,10 +94,17 @@ CATEGORY_FIELDS = (
     "notice_period",
     "payment_due_day",
     "tds_percent",
+    "billing_frequency",
+    "gst_treatment",
+    "gst_rate",
 )
 # Terms an addendum changes once the agreement is signed (LC-3).
 TERM_FIELDS = (
     "monthly_rent",
+    "maintenance_charge",
+    "billing_frequency",
+    "gst_treatment",
+    "gst_rate",
     "security_deposit",
     "terms",
     "lock_in_period",
@@ -116,6 +124,53 @@ FIELD_LABEL = {
     "government_order_reference": "government order reference",
     "vehicle_registration": "vehicle registration",
 }
+
+
+# A contract ending within this many days reads as EXPIRING (the same as "ending soon").
+EXPIRING_DAYS = 60
+
+
+def check_gst(treatment: str | None, rate: Decimal | None) -> None:
+    taxed = treatment is not None and treatment != TaxTreatment.EXEMPT
+    if taxed and rate is None:
+        raise BadRequestError("Enter the GST rate, or choose a treatment without GST.")
+    if not taxed and rate is not None:
+        raise BadRequestError("A GST rate needs GST to be included in, or added to, the price.")
+
+
+def agreed_gst(treatment: str | None, rate: Any) -> dict[str, Any]:
+    """A price's GST as a contract records it. A taxed price without a rate records none:
+    no rate is assumed."""
+    if treatment is None:
+        return {"gst_treatment": None, "gst_rate": None}
+    if treatment == TaxTreatment.EXEMPT:
+        return {"gst_treatment": TaxTreatment.EXEMPT.value, "gst_rate": None}
+    if rate is None:
+        return {"gst_treatment": None, "gst_rate": None}
+    return {"gst_treatment": TaxTreatment(treatment).value, "gst_rate": Decimal(str(rate))}
+
+
+def contract_stage(
+    contract: TenantOccupancy,
+    today: date,
+    agreement: DocumentStatus | None,
+    renewed: bool,
+) -> str:
+    """One stage for people to read. A pending contract follows its agreement; after that
+    its dates decide. ``renewed``: an approved renewal follows it."""
+    status = effective_status(contract, today)
+    if status == ContractStatus.PENDING:
+        return agreement.value if agreement is not None else "DRAFT"
+    if status == "EXPIRED":
+        return "SUPERSEDED" if renewed else "EXPIRED"
+    if (
+        status == ContractStatus.ACTIVE
+        and not renewed
+        and contract.end_date is not None
+        and contract.end_date <= today + timedelta(days=EXPIRING_DAYS)
+    ):
+        return "EXPIRING"
+    return status
 
 
 def effective_status(contract: TenantOccupancy, today: date) -> str:
@@ -269,6 +324,7 @@ class ContractService:
             status=ContractStatus.PENDING,
             created_by=self.actor.id if self.actor else None,
         )
+        check_gst(contract.gst_treatment, contract.gst_rate)
         self._check_category(contract)
         self.session.add(contract)
         flush(self.session)
@@ -412,10 +468,9 @@ class ContractService:
         changed_terms = sorted(
             k for k in TERM_FIELDS if k in values and values[k] != getattr(contract, k)
         )
-        if (
-            changed_terms
-            and self._agreement_statuses({contract.id}).get(contract.id) == DocumentStatus.SIGNED
-        ):
+        # One agreement covers every seat of a contract, whichever seat it was made from.
+        rows = {m.id for m in group_members(self.session, contract)}
+        if changed_terms and DocumentStatus.SIGNED in self._agreement_statuses(rows).values():
             raise ConflictError(
                 "The agreement is signed. Change "
                 + ", ".join(k.replace("_", " ") for k in changed_terms)
@@ -428,6 +483,7 @@ class ContractService:
         for member in members:
             for field, value in shared.items():
                 setattr(member, field, value)
+            check_gst(member.gst_treatment, member.gst_rate)
             self._check_category(member)
         self._check_order(contract)
         if dates and self._is_holding(contract):
@@ -693,6 +749,9 @@ class ContractService:
                 monthly_rent=values.get("monthly_rent", old.monthly_rent)
                 if i == 0
                 else old.monthly_rent,
+                maintenance_charge=values.get("maintenance_charge", old.maintenance_charge)
+                if i == 0
+                else old.maintenance_charge,
                 security_deposit=values.get("security_deposit", old.security_deposit)
                 if i == 0
                 else old.security_deposit,
@@ -776,9 +835,19 @@ class ContractService:
             end = max(booking.end_at.astimezone(_zone()).date() - timedelta(days=1), start)
         rent = values.get("monthly_rent")
         deposit = values.get("security_deposit")
+        maintenance = values.get("maintenance_charge")
+        values = dict(values)
         if rent is None or deposit is None:
             suggestion = self.suggest_pricing(booking.space_id, start)
-            rent = suggestion["monthly_rent"] if rent is None else rent
+            if rent is None:
+                # These belong to the suggested rent. A typed rent may already include
+                # them, so nothing is added to it.
+                rent = suggestion["monthly_rent"]
+                if maintenance is None:
+                    maintenance = suggestion["maintenance_charge"]
+                if values.get("gst_treatment") is None and values.get("gst_rate") is None:
+                    values["gst_treatment"] = suggestion["gst_treatment"]
+                    values["gst_rate"] = suggestion["gst_rate"]
             deposit = suggestion["security_deposit"] if deposit is None else deposit
         BookingService(self.session, self.actor).cancel(
             booking.id, "Turned into a contract by the property team.", action="converted"
@@ -791,6 +860,7 @@ class ContractService:
             start_date=start,
             end_date=end,
             monthly_rent=rent,
+            maintenance_charge=maintenance,
             security_deposit=deposit,
             currency=booking.quoted_currency or "INR",
             notes=values.get("notes") or f"Made from booking {booking.reference}.",
@@ -800,6 +870,7 @@ class ContractService:
             **{f: values[f] for f in CATEGORY_FIELDS if values.get(f) is not None},
         )
         self._check_order(contract)
+        check_gst(contract.gst_treatment, contract.gst_rate)
         self._check_category(contract)
         self.session.add(contract)
         flush(self.session)
@@ -814,20 +885,28 @@ class ContractService:
         return self.get(contract.id)
 
     def suggest_pricing(self, space_id: uuid.UUID | None, on: date) -> dict[str, Any]:
-        """D10.3-D10.4: rent and deposit suggested from the space's monthly pricing. The
-        admin may change them; a deposit of zero is allowed."""
+        """D10.3-D10.4: rent, maintenance, GST and deposit suggested from the space's monthly
+        pricing. The admin may change them; a deposit of zero is allowed. Maintenance and
+        added GST are kept apart from the rent, so neither is charged twice."""
         from app.services.pricing import PricingService
 
-        out: dict[str, Any] = {"monthly_rent": None, "security_deposit": None}
+        out: dict[str, Any] = dict.fromkeys(
+            ("monthly_rent", "maintenance_charge", "gst_treatment", "gst_rate", "security_deposit")
+        )
         if space_id is None:
             return out
         try:
-            _, estimate = PricingService(self.session).estimate(
+            price, estimate = PricingService(self.session).estimate(
                 space_id, BillingPeriod.MONTHLY, on=on
             )
         except (NotFoundError, BadRequestError):
             return out
-        out["monthly_rent"] = Decimal(str(estimate.recurring_total))
+        out["monthly_rent"] = Decimal(str(estimate.rent)) + Decimal(
+            str(estimate.additional_charges)
+        )
+        if estimate.maintenance:
+            out["maintenance_charge"] = Decimal(str(estimate.maintenance))
+        out.update(agreed_gst(price.rule.tax_treatment, price.rule.tax_rate))
         if estimate.deposit is not None:
             out["security_deposit"] = Decimal(str(estimate.deposit))
         return out
@@ -1120,7 +1199,6 @@ class ContractService:
             entity_type="contracts",
             entity_id=contract.id,
             property_id=contract.property_id,
-            at=datetime.now(UTC),
             message=f"Contract {contract.reference} was {action}"
             + (f" {suffix}" if suffix and not suffix.startswith(":") else suffix)
             + ".",
@@ -1176,6 +1254,14 @@ class ContractService:
                 )
             ).all()
         )
+        approved_renewals = set(
+            self.session.scalars(
+                select(TenantOccupancy.renews_contract_id).where(
+                    TenantOccupancy.renews_contract_id.in_(ids),
+                    TenantOccupancy.status.in_((ContractStatus.ACTIVE, ContractStatus.TERMINATED)),
+                )
+            )
+        )
         # A customer's pending request holds its space too; read the holds, not the status.
         held = {
             c.id for c in contracts if c.status == ContractStatus.PENDING and self._is_holding(c)
@@ -1199,6 +1285,9 @@ class ContractService:
                     end_date=c.end_date,
                     original_end_date=c.original_end_date,
                     status=status,  # type: ignore[arg-type]
+                    stage=contract_stage(  # type: ignore[arg-type]
+                        c, today, agreements.get(c.id), c.id in approved_renewals
+                    ),
                     holds_inventory=c.status in HOLDING_CONTRACT_STATUSES or c.id in held,
                     monthly_rent=c.monthly_rent,
                     security_deposit=c.security_deposit,
@@ -1237,6 +1326,10 @@ class ContractService:
                     notice_period=c.notice_period,
                     payment_due_day=c.payment_due_day,
                     tds_percent=c.tds_percent,
+                    maintenance_charge=c.maintenance_charge,
+                    billing_frequency=c.billing_frequency,
+                    gst_treatment=c.gst_treatment,
+                    gst_rate=c.gst_rate,
                     booking_id=c.booking_id,
                     missing_for_approval=self._missing(c) if c.status == "PENDING" else [],
                 )

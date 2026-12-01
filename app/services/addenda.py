@@ -24,15 +24,21 @@ from sqlalchemy.orm import Session
 
 from app.core.errors import BadRequestError, ConflictError, NotFoundError
 from app.models.agreement import ContractAddendum
-from app.models.enums import AddendumStatus, ContractStatus
+from app.models.enums import AddendumStatus, BillingFrequency, ContractStatus, TaxTreatment
 from app.models.tenant import TenantOccupancy
 from app.models.user import AppUser
 from app.services.agreements import MAX_SIGNED_COPY_BYTES, PDF, check_signers
 from app.services.base import commit, flush, log_activity
+from app.services.contracts import CATEGORY_FIELDS, check_gst, group_members
 from app.storage import ObjectStorage
 
 # What an addendum may change, and how each value is read.
-MONEY = ("monthly_rent", "security_deposit")
+MONEY = ("monthly_rent", "maintenance_charge", "security_deposit")
+PERCENTS = ("tds_percent", "gst_rate")
+CHOICES = {
+    "billing_frequency": BillingFrequency,
+    "gst_treatment": TaxTreatment,
+}
 COUNTS = ("expected_headcount", "occupants")
 TEXTS = {
     "terms": 20_000,
@@ -42,7 +48,7 @@ TEXTS = {
     "government_order_reference": 100,
     "vehicle_registration": 20,
 }
-CHANGEABLE = (*MONEY, *COUNTS, *TEXTS)
+CHANGEABLE = (*MONEY, *PERCENTS, "payment_due_day", *CHOICES, *COUNTS, *TEXTS)
 
 
 def clean_changes(raw: dict[str, Any]) -> dict[str, Any]:
@@ -62,9 +68,28 @@ def clean_changes(raw: dict[str, Any]) -> dict[str, Any]:
                 amount = Decimal(str(value))
             except InvalidOperation as exc:
                 raise BadRequestError(f"{key.replace('_', ' ')} must be an amount.") from exc
-            if amount < 0 or amount >= Decimal("10000000000"):
+            if not amount.is_finite() or amount < 0 or amount >= Decimal("10000000000"):
                 raise BadRequestError(f"{key.replace('_', ' ')} is out of range.")
             out[key] = str(amount.quantize(Decimal("0.01")))
+        elif key in PERCENTS:
+            try:
+                percent = Decimal(str(value))
+            except InvalidOperation as exc:
+                raise BadRequestError(f"{key.replace('_', ' ')} must be a number.") from exc
+            if not percent.is_finite() or not 0 <= percent <= 100:
+                raise BadRequestError(f"{key.replace('_', ' ')} must be from 0 to 100.")
+            out[key] = str(percent.quantize(Decimal("0.01")))
+        elif key == "payment_due_day":
+            if str(value) not in {str(day) for day in range(1, 29)}:
+                raise BadRequestError("The payment due day must be from 1 to 28.")
+            out[key] = int(value)
+        elif key in CHOICES:
+            allowed = [choice.value for choice in CHOICES[key]]
+            if value not in allowed:
+                raise BadRequestError(
+                    f"{key.replace('_', ' ')} must be one of: {', '.join(allowed)}."
+                )
+            out[key] = value
         elif key in COUNTS:
             if not str(value).isdigit() or int(value) <= 0:
                 raise BadRequestError(f"{key.replace('_', ' ')} must be a whole number above 0.")
@@ -76,7 +101,17 @@ def clean_changes(raw: dict[str, Any]) -> dict[str, Any]:
             out[key] = text
     if not out:
         raise BadRequestError("Say what the addendum changes.")
+    if out.get("gst_treatment", "") in (None, TaxTreatment.EXEMPT):
+        out.setdefault("gst_rate", None)  # without GST there is no rate
     return out
+
+
+def _check_gst_after(contract: TenantOccupancy, changes: dict[str, Any]) -> None:
+    rate = changes.get("gst_rate", contract.gst_rate)
+    check_gst(
+        changes.get("gst_treatment", contract.gst_treatment),
+        Decimal(rate) if rate is not None else None,
+    )
 
 
 class AddendumService:
@@ -110,12 +145,14 @@ class AddendumService:
         summary = " ".join((summary or "").split())
         if not summary:
             raise BadRequestError("Describe the change in a few words.")
+        cleaned = clean_changes(changes)
+        _check_gst_after(contract, cleaned)
         addendum = ContractAddendum(
             contract_id=contract.id,
             status=AddendumStatus.DRAFT,
             effective_date=effective_date,
             summary=summary[:5000],
-            changes=clean_changes(changes),
+            changes=cleaned,
             created_by=self.actor.id if self.actor else None,
         )
         self.session.add(addendum)
@@ -173,15 +210,25 @@ class AddendumService:
                 f"Contract {contract.reference} is {contract.status.lower()}; its addendum "
                 "can no longer be applied."
             )
+        # Another addendum may have changed the GST since this one was drafted.
+        _check_gst_after(contract, addendum.changes)
         if self.storage is None:
             raise ConflictError("File storage is not configured on the server.")
         path = f"contracts/addenda/{contract.id}/{addendum.id}.pdf"
         self.storage.put(path, data, PDF)
         previous: dict[str, Any] = {}
+        seats = [
+            row
+            for row in group_members(self.session, contract)
+            if row.id == contract.id or row.status == ContractStatus.ACTIVE
+        ]
         for key, value in addendum.changes.items():
             old = getattr(contract, key)
             previous[key] = str(old) if isinstance(old, Decimal) else old
-            setattr(contract, key, Decimal(value) if key in MONEY and value is not None else value)
+            decimal = key in (*MONEY, *PERCENTS) and value is not None
+            # Terms every seat shares change on every seat, as when edited before signing.
+            for row in seats if key in CATEGORY_FIELDS else [contract]:
+                setattr(row, key, Decimal(value) if decimal else value)
         addendum.previous = previous
         addendum.bucket = self.storage.bucket
         addendum.object_path = path

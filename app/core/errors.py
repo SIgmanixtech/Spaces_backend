@@ -26,6 +26,7 @@ _HTTP_CODES = {
     413: "payload_too_large",
     415: "unsupported_media_type",
     422: "validation_error",
+    429: "too_many_requests",
     503: "service_unavailable",
 }
 
@@ -89,6 +90,17 @@ class UnsupportedMediaTypeError(AppError):
     code = "unsupported_media_type"
 
 
+class TooManyRequestsError(AppError):
+    status_code = 429
+    code = "too_many_requests"
+
+    def __init__(self, retry_after: int) -> None:
+        minutes = -(-retry_after // 60)
+        wait = f"{retry_after} seconds" if retry_after < 60 else f"{minutes} minute(s)"
+        super().__init__(f"Too many attempts. Wait about {wait}, then try again.")
+        self.retry_after = retry_after
+
+
 class ServiceUnavailableError(AppError):
     status_code = 503
     code = "service_unavailable"
@@ -122,6 +134,8 @@ def register_exception_handlers(app: FastAPI) -> None:
     @app.exception_handler(AppError)
     async def _app_error(_: Request, exc: AppError) -> JSONResponse:
         headers = {"WWW-Authenticate": "Bearer"} if exc.status_code == 401 else None
+        if isinstance(exc, TooManyRequestsError):
+            headers = {"Retry-After": str(exc.retry_after)}
         return error_response(
             exc.status_code, exc.code, exc.detail, exc.errors, headers, exc.conflicts
         )

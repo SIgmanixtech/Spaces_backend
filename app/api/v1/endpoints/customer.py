@@ -8,7 +8,7 @@ import uuid
 from datetime import UTC, datetime
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Response
+from fastapi import APIRouter, Depends, Request, Response
 from sqlalchemy.orm import Session
 
 from app.api.dependencies import (
@@ -23,6 +23,7 @@ from app.api.v1.endpoints.agreements import agreement_read
 from app.api.v1.endpoints.files import Storage, StorageFactory
 from app.api.v1.endpoints.invoices import pdf_response
 from app.core.errors import ForbiddenError, NotFoundError
+from app.core.rate_limit import limit_message, limit_sign_in
 from app.core.security import TokenVerifier
 from app.models.agreement import BookingDocument, ContractDocument
 from app.models.enums import BookingStatus
@@ -86,9 +87,10 @@ HELD = {409: _error("The space is not free for that time, or has no price for th
 @router.post(
     "/password-recovery", status_code=202, responses=VALIDATION_ERROR, summary="Reset password"
 )
-def password_recovery(body: PasswordRecovery, gateway: Gateway) -> dict[str, str]:
+def password_recovery(request: Request, body: PasswordRecovery, gateway: Gateway) -> dict[str, str]:
     """Public. Sends a reset link if the address has an account; the answer is the same
     either way."""
+    limit_message(request, str(body.email))
     gateway.recover(str(body.email))
     return {"message": "If an account uses that email, a reset link is on its way."}
 
@@ -104,11 +106,12 @@ def password_recovery(body: PasswordRecovery, gateway: Gateway) -> dict[str, str
     summary="Set a password from an invitation or reset link",
 )
 def set_password(
-    body: SetPassword, session: DbSession, gateway: Gateway, verifier: Verifier
+    request: Request, body: SetPassword, session: DbSession, gateway: Gateway, verifier: Verifier
 ) -> SessionRead:
     """Public (the link's token is the proof). An invited tenant sets a password (the first
     time activates their client access); any active customer sets a new one from a reset
     link. Returns a session."""
+    limit_sign_in(request, body.access_token)
     claims = verifier.verify(body.access_token)
     user = session.get(AppUser, claims.subject)
     if user is None:
@@ -307,9 +310,10 @@ def cancel_booking(
 @router.post(
     "/otp/request", status_code=202, responses=VALIDATION_ERROR, summary="Email a sign-in code"
 )
-def request_otp(body: OtpRequest, gateway: Gateway) -> dict[str, str]:
+def request_otp(request: Request, body: OtpRequest, gateway: Gateway) -> dict[str, str]:
     """Public. Emails a one-time sign-in code (its length is a Supabase setting). Only existing
     accounts get one; an unknown address gets the same answer and nothing is sent."""
+    limit_message(request, str(body.email))
     gateway.send_otp(str(body.email).strip().lower())
     if getattr(gateway, "test_mode", False):
         return {
@@ -326,10 +330,11 @@ def request_otp(body: OtpRequest, gateway: Gateway) -> dict[str, str]:
     summary="Check an emailed sign-in code",
 )
 def verify_otp(
-    body: OtpVerify, session: DbSession, gateway: Gateway, verifier: Verifier
+    request: Request, body: OtpVerify, session: DbSession, gateway: Gateway, verifier: Verifier
 ) -> OtpResult:
     """Public. SIGNED_IN with a session, or REGISTRATION_REQUIRED for a new customer, who
     then completes /customer/onboarding."""
+    limit_sign_in(request, str(body.email))
     supabase_session = gateway.verify_otp(str(body.email).strip().lower(), body.code)
     return finish_code_sign_in(session, verifier, supabase_session)
 
@@ -340,9 +345,11 @@ def verify_otp(
     responses={**VALIDATION_ERROR, 503: _error("SMS sign-in is not configured.")},
     summary="Text a sign-in code to a mobile number",
 )
-def request_phone_otp(body: PhoneOtpRequest, gateway: Gateway) -> dict[str, str]:
+def request_phone_otp(request: Request, body: PhoneOtpRequest, gateway: Gateway) -> dict[str, str]:
     """Public. The answer is the same whether or not the number has an account."""
-    gateway.send_phone_otp(normalize_phone(body.phone))
+    phone = normalize_phone(body.phone)
+    limit_message(request, phone)
+    gateway.send_phone_otp(phone)
     if getattr(gateway, "test_mode", False):
         return {
             "message": "Test mode: no code is sent. Enter the test code you were given.",
@@ -358,9 +365,11 @@ def request_phone_otp(body: PhoneOtpRequest, gateway: Gateway) -> dict[str, str]
     summary="Check a texted sign-in code",
 )
 def verify_phone_otp(
-    body: PhoneOtpVerify, session: DbSession, gateway: Gateway, verifier: Verifier
+    request: Request, body: PhoneOtpVerify, session: DbSession, gateway: Gateway, verifier: Verifier
 ) -> OtpResult:
-    supabase_session = gateway.verify_phone_otp(normalize_phone(body.phone), body.code)
+    phone = normalize_phone(body.phone)
+    limit_sign_in(request, phone)
+    supabase_session = gateway.verify_phone_otp(phone, body.code)
     return finish_code_sign_in(session, verifier, supabase_session)
 
 
@@ -673,10 +682,13 @@ def cancel_checkout(
     responses={**VALIDATION_ERROR, 403: _error("Registration is closed.")},
     summary="Create a customer account",
 )
-def register(body: CustomerRegistration, session: DbSession, gateway: Gateway) -> dict[str, str]:
+def register(
+    request: Request, body: CustomerRegistration, session: DbSession, gateway: Gateway
+) -> dict[str, str]:
     """Creates a CUSTOMER sign-in only: never a tenant, never another role. Supabase emails a
     confirmation link; the customer signs in after confirming. The same answer is given
     whether or not the email was already registered, so addresses cannot be probed."""
+    limit_message(request, str(body.email))
     CustomerRegistrationService(session, gateway).register(
         body.full_name, str(body.email), body.phone, body.password
     )

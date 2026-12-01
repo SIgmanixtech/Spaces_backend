@@ -123,7 +123,10 @@ class AssignmentQuote(ReadSchema):
     pricing_missing: str | None = Field(
         description="Why there is no monthly price: no invoice can be made without one."
     )
-    invoice: InvoicePreview | None
+    invoice: InvoicePreview | None = Field(description="The rent's own invoice.")
+    maintenance_invoice: InvoicePreview | None = Field(
+        default=None, description="A separate invoice, when there is maintenance."
+    )
     quantity: int = 1
     spaces: list[QuoteSpace] = Field(default_factory=list)
 
@@ -154,6 +157,7 @@ class OnboardResult(ReadSchema):
     created_tenant: bool
     contract: ContractRead
     invoice: InvoiceRead | None
+    maintenance_invoice: InvoiceRead | None = None
     invoice_skipped: str | None = Field(description="Why no invoice was made, if none was.")
     signature_saved: bool
 

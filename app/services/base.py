@@ -1,9 +1,10 @@
 """Shared service behaviour: transactions, conflict translation, activity log, CRUD."""
 
+import threading
 import uuid
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, ClassVar, Generic, TypeVar
 
 import psycopg.errors
@@ -116,6 +117,18 @@ def commit(session: Session) -> None:
         raise ConflictError(_conflict_message(exc)) from None
 
 
+_moment_lock = threading.Lock()
+_last_moment = datetime.min.replace(tzinfo=UTC)
+
+
+def _next_moment() -> datetime:
+    """Now, and always later than the moment before (the clock can give the same time twice)."""
+    global _last_moment
+    with _moment_lock:
+        _last_moment = max(datetime.now(UTC), _last_moment + timedelta(microseconds=1))
+        return _last_moment
+
+
 def log_activity(
     session: Session,
     actor: AppUser | None,
@@ -129,8 +142,8 @@ def log_activity(
 ) -> None:
     """Record a change in the same transaction as the change itself.
 
-    ``at`` stamps the entry with the moment of the step instead of the transaction's
-    start, which keeps several steps of one transaction in order."""
+    Each entry gets its own moment (or ``at``), not the transaction's start, so several
+    steps of one transaction stay in the order they happened."""
     entry = ActivityLog(
         actor_id=actor.id if actor else None,
         action=action,
@@ -139,8 +152,7 @@ def log_activity(
         property_id=property_id,
         message=message[:500],
     )
-    if at is not None:
-        entry.created_at = at
+    entry.created_at = at if at is not None else _next_moment()
     session.add(entry)
 
 

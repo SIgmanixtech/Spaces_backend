@@ -21,7 +21,7 @@ import uuid
 from collections import defaultdict
 from datetime import UTC, datetime
 from decimal import Decimal
-from typing import Any
+from typing import Any, Literal
 
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
@@ -58,7 +58,12 @@ from app.schemas.invoice import (
 from app.services.accounts import AccountService
 from app.services.base import commit, flush, log_activity
 from app.services.contracts import ContractService, group_members
-from app.services.invoice_drafts import last_maintenance, release_expenses
+from app.services.invoice_drafts import (
+    MAINTENANCE,
+    agreed_maintenance,
+    last_maintenance,
+    release_expenses,
+)
 from app.services.invoice_pdf import invoice_details, invoice_pdf
 from app.services.occupancy import business_today
 from app.services.reimbursements import tax_on
@@ -70,6 +75,19 @@ CATEGORY_LABEL = {
 }
 ZERO = Decimal("0.00")
 COUNTED = (PaymentStatus.RECORDED.value, PaymentStatus.VERIFIED.value)
+
+
+def _purpose(invoice: Invoice, categories: set[str]) -> Literal["LEASE", "MAINTENANCE"] | None:
+    """Its lines decide; an automatic draft with none yet is known by its key."""
+    if invoice.contract_id is None:
+        return None
+    if categories == {ChargeCategory.SPACE_FEE.value}:
+        return "LEASE"
+    if categories == {ChargeCategory.MAINTENANCE_FEE.value}:
+        return "MAINTENANCE"
+    if not categories and invoice.auto_key:
+        return "MAINTENANCE" if invoice.auto_key.startswith(f"{MAINTENANCE.key}:") else "LEASE"
+    return None
 
 
 def _expense_total(expense: ReimbursementExpense) -> Decimal:
@@ -203,6 +221,7 @@ class InvoiceService:
                     booking_id=i.booking_id,
                     booking_reference=bookings.get(i.booking_id) if i.booking_id else None,
                     automatic="BOOKING" if i.booking_id else "MONTHLY" if i.auto_key else None,
+                    purpose=_purpose(i, {line.category for line in lines[i.id]}),
                     status=i.status,
                     payment_state=state,
                     invoice_date=i.invoice_date,
@@ -388,14 +407,17 @@ class InvoiceService:
         the admin saves the lines."""
         invoice = self._invoice(invoice_id)
         account, tenant = self._account(invoice.account_id)
-        # An automatic draft already has its rent; offering it again invites charging twice.
+        # An automatic draft already has its charge, and the other one has an invoice of its
+        # own; offering either again invites charging twice.
+        automatic = invoice.auto_key is not None
+        for_maintenance = automatic and invoice.auto_key.startswith(f"{MAINTENANCE.key}:")
         saved = (
             set(
                 self.session.scalars(
                     select(InvoiceLine.category).where(InvoiceLine.invoice_id == invoice.id)
                 )
             )
-            if invoice.auto_key
+            if automatic
             else set()
         )
         out: list[LineSuggestion] = []
@@ -406,6 +428,7 @@ class InvoiceService:
             if (
                 contract
                 and ChargeCategory.SPACE_FEE not in saved
+                and not for_maintenance
                 and contract.status == ContractStatus.ACTIVE
                 and all(r is not None for r in rents)
                 and rents
@@ -420,20 +443,30 @@ class InvoiceService:
                         source=f"Contract {contract.reference}: agreed monthly rent",
                     )
                 )
-            previous = last_maintenance(
-                self.session,
-                [m.id for m in members],
-                invoice.period_start or invoice.invoice_date,
-                invoice.currency,
-            )
-            if previous is not None and ChargeCategory.MAINTENANCE_FEE not in saved:
+            # The agreed charge, or (only when there is none) what was charged last time.
+            agreed = agreed_maintenance(members)
+            amount, source = agreed, ""
+            if agreed > 0 and contract:
+                source = f"Contract {contract.reference}: agreed monthly maintenance"
+            elif contract:
+                previous = last_maintenance(
+                    self.session,
+                    [m.id for m in members],
+                    invoice.period_start or invoice.invoice_date,
+                    invoice.currency,
+                )
+                if previous is not None:
+                    amount = previous[1]
+                    source = f"As charged on {previous[0]}; check it still applies"
+            separate = automatic and not for_maintenance and agreed > 0
+            if contract and source and not separate and ChargeCategory.MAINTENANCE_FEE not in saved:
                 out.append(
                     LineSuggestion(
                         category=ChargeCategory.MAINTENANCE_FEE,
                         description=f"Maintenance Fee, contract {contract.reference}",
-                        amount=previous[1],
+                        amount=amount,
                         expense_id=None,
-                        source=f"As charged on {previous[0]}; check it still applies",
+                        source=source,
                     )
                 )
         contract_ids = (

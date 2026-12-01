@@ -49,6 +49,7 @@ os.environ.update(
     {
         "APP_ENV": "test",
         "LOG_LEVEL": "WARNING",
+        "RATE_LIMITS_ENABLED": "false",
         "DATABASE_URL": _url,
         "SUPABASE_URL": "http://supabase.test",
         "CORS_ALLOWED_ORIGINS": "http://localhost:8080,http://localhost:8081,http://localhost:5173",

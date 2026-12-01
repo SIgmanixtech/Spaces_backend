@@ -11,9 +11,10 @@ One admin action, one transaction:
 3. The account: opened now (owner decision 14 Nov 2026: a tenant the property team adds
    with a space gets an account at once; elsewhere BR-025 still waits for a completed
    contract).
-4. The initial invoice, a DRAFT (the admin reviews and issues it): one full month from
-   the start date (no proration rule exists), a Space Fee line for the rent and a
-   Maintenance Fee line for the maintenance, amounts from the pricing engine. Tax and
+4. The initial invoices, DRAFTS (the admin reviews and issues them): one full month from
+   the start date (no proration rule exists). One for the rent and, when there is any, a
+   separate one for the maintenance (owner request of 1 Dec 2026), amounts from the
+   pricing engine; the contract keeps the maintenance and GST too. Tax and
    additional charges are shown in the breakdown but not invoiced: the invoice module has
    no tax lines and only the three charge categories (decisions D5-D7 stay open). No
    price, no invoice: the tenant and contract are still saved, and the reason is returned.
@@ -34,7 +35,7 @@ from datetime import timedelta
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import exists, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
@@ -48,14 +49,13 @@ from app.models.account import Account
 from app.models.building import Building, Floor
 from app.models.enums import (
     BillingPeriod,
-    ChargeCategory,
     ContractStatus,
     InvoiceStatus,
     SpaceOperationalStatus,
     SpaceType,
     TenantStatus,
 )
-from app.models.invoice import Invoice
+from app.models.invoice import Invoice, InvoiceLine
 from app.models.property import Property
 from app.models.space import Space
 from app.models.tenant import Tenant, TenantOccupancy
@@ -71,6 +71,7 @@ from app.schemas.tenant_onboarding import (
 from app.services.allocations import AllocationEngine, contract_period
 from app.services.base import log_activity, one_transaction, require
 from app.services.customer_rentals import add_months
+from app.services.invoice_drafts import LEASE, MAINTENANCE, Kind
 from app.services.occupancy import business_today
 from app.services.pricing import PricingService, is_priceable
 from app.services.tenant_signature import SignatureUpload, delete_replaced, store_signature
@@ -79,7 +80,7 @@ from app.storage import ObjectStorage
 INITIAL_NOTE = "Initial invoice for contract {reference}: first month from the start date."
 NOT_INVOICED = (
     "Tax and additional charges are shown above but not invoiced automatically: the invoice "
-    "has Space Fee and Maintenance Fee lines only. Add other lines on the draft if they apply."
+    "has one Space Fee or Maintenance Fee line. Add other lines on the draft if they apply."
 )
 
 
@@ -212,14 +213,17 @@ class TenantOnboardingService:
             conflicts=conflicts,
             pricing=pricing,
             pricing_missing=missing,
-            invoice=self._invoice_preview(spaces, start, pricing) if pricing else None,
+            invoice=self._invoice_preview(spaces, start, pricing, LEASE) if pricing else None,
+            maintenance_invoice=self._invoice_preview(spaces, start, pricing, MAINTENANCE)
+            if pricing and pricing.maintenance > 0
+            else None,
             quantity=len(spaces),
             spaces=rows,
         )
 
     @staticmethod
     def _invoice_preview(
-        spaces: list[Space], start: Any, pricing: PricingBreakdown
+        spaces: list[Space], start: Any, pricing: PricingBreakdown, kind: Kind
     ) -> InvoicePreview:
         period_end = add_months(start, 1) - timedelta(days=1)
         names = (
@@ -228,19 +232,14 @@ class TenantOnboardingService:
             else f"{len(spaces)} spaces ({', '.join(s.name for s in spaces)})"
         )
         where = f"{names}, {start:%d %b %Y} to {period_end:%d %b %Y}"
+        rent = kind is LEASE
         lines = [
             InvoicePreviewLine(
-                category=ChargeCategory.SPACE_FEE, description=f"Rent: {where}", amount=pricing.rent
+                category=kind.category,
+                description=f"{'Rent' if rent else 'Maintenance'}: {where}",
+                amount=pricing.rent if rent else pricing.maintenance,
             )
         ]
-        if pricing.maintenance > 0:
-            lines.append(
-                InvoicePreviewLine(
-                    category=ChargeCategory.MAINTENANCE_FEE,
-                    description=f"Maintenance: {where}",
-                    amount=pricing.maintenance,
-                )
-            )
         return InvoicePreview(
             period_start=start,
             period_end=period_end,
@@ -269,7 +268,19 @@ class TenantOnboardingService:
                         raise ConflictError(quote.conflicts[0])
                     contract = self._contracts(tenant, assignment, quote)
                 self._open_account(tenant)
-                invoice_id, skipped = self._initial_invoice(tenant, contract, quote)
+                invoice_id, skipped = None, None
+                maintenance_id = None
+                if quote.invoice is None:
+                    skipped = (
+                        f"No invoice was made: {quote.pricing_missing} Add a monthly price for "
+                        "this space, then create the invoice from Accounts."
+                    )
+                else:
+                    invoice_id = self._initial_invoice(tenant, contract, quote.invoice)
+                if quote.maintenance_invoice is not None:
+                    maintenance_id = self._initial_invoice(
+                        tenant, contract, quote.maintenance_invoice
+                    )
                 if signature is not None:
                     storage = self._storage()
                     path = store_signature(self.session, storage, self.actor, tenant, signature)
@@ -292,6 +303,9 @@ class TenantOnboardingService:
             contract=ContractService(self.session, self.actor).get(contract.id),
             invoice=InvoiceService(self.session, self.actor).get(invoice_id)
             if invoice_id
+            else None,
+            maintenance_invoice=InvoiceService(self.session, self.actor).get(maintenance_id)
+            if maintenance_id
             else None,
             invoice_skipped=skipped,
             signature_saved=signature is not None,
@@ -351,7 +365,7 @@ class TenantOnboardingService:
         """One ACTIVE contract per chosen space (a several-seat contract shares a group),
         through the contract service, so the allocation engine checks every space. Each
         seat's rent and deposit come from its own pricing rule. Returns the first."""
-        from app.services.contracts import ContractService
+        from app.services.contracts import ContractService, agreed_gst
 
         keys = (
             "contract_type",
@@ -363,13 +377,16 @@ class TenantOnboardingService:
         terms = {k: assignment[k] for k in keys if assignment.get(k) is not None}
         made: list[TenantOccupancy] = []
         for space_id in assignment["space_ids"]:
-            rent = deposit = None
+            rent = deposit = maintenance = None
+            gst: dict[str, Any] = {}
             currency = "INR"
             if quote.pricing is not None:
-                _, estimate = PricingService(self.session).estimate(
+                price, estimate = PricingService(self.session).estimate(
                     space_id, BillingPeriod.MONTHLY, on=assignment["start_date"]
                 )
                 rent = _money(estimate.rent)
+                maintenance = _money(estimate.maintenance) if estimate.maintenance else None
+                gst = agreed_gst(price.rule.tax_treatment, price.rule.tax_rate)
                 deposit = _money(estimate.deposit)
                 currency = estimate.currency
             read = ContractService(self.session, self.actor).create(
@@ -380,9 +397,11 @@ class TenantOnboardingService:
                     "start_date": assignment["start_date"],
                     "end_date": assignment.get("end_date"),
                     "monthly_rent": rent,
+                    "maintenance_charge": maintenance,
                     "security_deposit": deposit,
                     "currency": currency,
                     "activate": True,
+                    **gst,
                     **terms,
                 }
             )
@@ -416,25 +435,24 @@ class TenantOnboardingService:
             )
 
     def _initial_invoice(
-        self, tenant: Tenant, contract: TenantOccupancy, quote: AssignmentQuote
-    ) -> tuple[uuid.UUID | None, str | None]:
+        self, tenant: Tenant, contract: TenantOccupancy, preview: InvoicePreview
+    ) -> uuid.UUID:
+        """The first draft for this preview's fee; a retry gets the one already made."""
         from app.services.invoices import InvoiceService
 
-        if quote.invoice is None:
-            return None, (
-                f"No invoice was made: {quote.pricing_missing} Add a monthly price for this "
-                "space, then create the invoice from Accounts."
-            )
-        preview = quote.invoice
         existing = self.session.scalar(
             select(Invoice.id).where(
                 Invoice.contract_id == contract.id,
                 Invoice.period_start == preview.period_start,
                 Invoice.status != InvoiceStatus.CANCELLED,
+                exists().where(
+                    InvoiceLine.invoice_id == Invoice.id,
+                    InvoiceLine.category == preview.lines[0].category,
+                ),
             )
         )
         if existing is not None:
-            return existing, None
+            return existing
         account_id = self.session.scalar(select(Account.id).where(Account.tenant_id == tenant.id))
         invoices = InvoiceService(self.session, self.actor)
         draft = invoices.create(
@@ -455,7 +473,7 @@ class TenantOnboardingService:
                 for line in preview.lines
             ],
         )
-        return draft.id, None
+        return draft.id
 
     def _storage(self) -> ObjectStorage:
         if self._storage_factory is None:

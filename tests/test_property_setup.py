@@ -50,6 +50,7 @@ def sigma_hub() -> dict:
             "city": "Hyderabad",
             "state": "Telangana",
             "postal_code": "500081",
+            "country": "India",
             "area_sqft": 33000,
         },
         "amenities": ["Gym", "Cafeteria", "gym"],

@@ -12,6 +12,7 @@ def property_payload(**overrides: object) -> dict[str, object]:
         "city": "Hyderabad",
         "state": "Telangana",
         "postal_code": "500001",
+        "country": "India",
     }
     payload.update(overrides)
     return payload
