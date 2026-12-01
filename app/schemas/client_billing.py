@@ -40,6 +40,7 @@ class CustomerInvoice(ReadSchema):
     id: uuid.UUID
     reference: str
     contract_reference: str | None
+    booking_reference: str | None = None
     status: InvoiceStatus = Field(description="ISSUED or CANCELLED; drafts are never shown.")
     payment_state: Literal["UNPAID", "PARTLY_PAID", "PAID"] | None = Field(
         description="Issued invoices only, from verified payments."

@@ -85,6 +85,11 @@ class InvoiceRead(ReadSchema):
     tenant_name: str
     contract_id: uuid.UUID | None
     contract_reference: str | None
+    booking_id: uuid.UUID | None
+    booking_reference: str | None
+    automatic: Literal["MONTHLY", "BOOKING"] | None = Field(
+        description="How the draft was made automatically; null when an admin made it."
+    )
     status: InvoiceStatus
     payment_state: Literal["UNPAID", "PARTLY_PAID", "PAID"] | None = Field(
         description="Issued invoices only; from verified payments."
@@ -106,6 +111,18 @@ class InvoiceRead(ReadSchema):
     cancel_reason: str | None
     created_at: datetime
     updated_at: datetime
+
+
+class SkippedContract(ReadSchema):
+    contract_reference: str
+    tenant_name: str
+    reason: str
+
+
+class MonthlyDraftsResult(ReadSchema):
+    created: list[str] = Field(description="References of the new drafts.")
+    already_drafted: int = Field(description="Contracts whose draft was already made.")
+    skipped: list[SkippedContract] = Field(description="Not drafted, and why.")
 
 
 class LineSuggestion(ReadSchema):

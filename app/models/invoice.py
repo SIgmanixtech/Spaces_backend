@@ -9,12 +9,15 @@ Built without the open billing decisions (D5-D7), so nothing is invented:
 - Payments are recorded against one issued invoice and count only once verified (BR-019);
   the same reference is refused twice, and payments never exceed the invoice total.
 - Security deposits and advances are not invoiced or paid here (BR-010, BR-030).
+- Drafts are also made automatically, monthly and for bookings (1 Dec 2026, migration
+  0028; app/services/invoice_drafts.py). An admin still checks and issues each one.
 References: INV-YYYY-NNNNNN and PAY-YYYY-NNNNNN (D7's proposed format).
 """
 
 import uuid
 from datetime import date, datetime
 from decimal import Decimal
+from typing import Any
 
 from sqlalchemy import (
     Boolean,
@@ -30,6 +33,7 @@ from sqlalchemy import (
     Text,
     text,
 )
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.base import Base
@@ -55,6 +59,13 @@ class Invoice(UUIDPrimaryKeyMixin, TimestampMixin, Base):
             "(status = 'CANCELLED') = (cancelled_at IS NOT NULL AND cancel_reason IS NOT NULL)",
             name="cancellation_recorded",
         ),
+        # A booking has at most one invoice that is not cancelled (migration 0028).
+        Index(
+            "uq_invoices_booking",
+            "booking_id",
+            unique=True,
+            postgresql_where=text("booking_id IS NOT NULL AND status <> 'CANCELLED'"),
+        ),
     )
 
     reference: Mapped[str] = mapped_column(
@@ -72,6 +83,14 @@ class Invoice(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     contract_id: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("tenant_occupancies.id", ondelete="RESTRICT"), index=True
     )
+    # The booking an automatic draft was made for.
+    booking_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("bookings.id", ondelete="RESTRICT")
+    )
+    # The contract and month an automatic monthly draft is for; unique even once cancelled.
+    auto_key: Mapped[str | None] = mapped_column(String(80), unique=True)
+    # Seller and buyer as printed, kept when the invoice is issued.
+    issued_details: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
     status: Mapped[str] = mapped_column(
         String(16), nullable=False, server_default=InvoiceStatus.DRAFT.value, index=True
     )

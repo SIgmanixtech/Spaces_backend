@@ -4,7 +4,7 @@ lines and of verified payments. Deposits and advances are never invoiced or paid
 
 import uuid
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Response
 
 from app.api.dependencies import CurrentAdmin, DbSession, ListParams
 from app.api.responses import NOT_FOUND, PROTECTED, _error
@@ -18,16 +18,31 @@ from app.schemas.invoice import (
     InvoiceRead,
     InvoiceUpdate,
     LineSuggestion,
+    MonthlyDraftsResult,
     PaymentCreate,
     PaymentRead,
     Reason,
     SpaceBookingRow,
 )
+from app.services.invoice_drafts import MonthlyDrafts
 from app.services.invoices import InvoiceService
 
 router = APIRouter(tags=["Accounts billing"], responses=PROTECTED)
 STEP = {409: _error("Not allowed in the current status; the message says why.")}
+NO_PDF = {409: _error("The PDF cannot be made yet; the message says why.")}
 BAD = {400: _error("A value breaks a rule (account, contract, expense, dates).")}
+
+
+def pdf_response(reference: str, data: bytes) -> Response:
+    return Response(
+        content=data,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": f'attachment; filename="{reference}.pdf"',
+            "Cache-Control": "private, no-store",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
 
 
 @router.get("/invoices", response_model=Page[InvoiceRead], summary="Invoices")
@@ -54,6 +69,28 @@ def list_invoices(
 )
 def create_invoice(admin: CurrentAdmin, session: DbSession, body: InvoiceCreate) -> InvoiceRead:
     return InvoiceService(session, admin).create(body.model_dump())
+
+
+@router.post(
+    "/invoices/monthly-drafts",
+    response_model=MonthlyDraftsResult,
+    summary="Make the missing monthly drafts now",
+)
+def make_monthly_drafts(admin: CurrentAdmin, session: DbSession) -> MonthlyDraftsResult:
+    """One draft per active contract for its current month; safe to repeat. Contracts
+    that were not drafted are listed with the reason. Nothing is issued."""
+    return MonthlyDrafts(session, admin).run()
+
+
+@router.get(
+    "/invoices/{invoice_id}/pdf",
+    response_class=Response,
+    responses={**NOT_FOUND, 200: {"content": {"application/pdf": {}}}, **NO_PDF},
+    summary="An invoice as a PDF",
+)
+def invoice_pdf(admin: CurrentAdmin, session: DbSession, invoice_id: uuid.UUID) -> Response:
+    """A draft or cancelled invoice is marked as such on every page."""
+    return pdf_response(*InvoiceService(session, admin).pdf(invoice_id))
 
 
 @router.get(

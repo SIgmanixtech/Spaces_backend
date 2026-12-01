@@ -13,10 +13,10 @@ from __future__ import annotations
 
 import uuid
 
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.orm import Session
 
-from app.core.errors import NotFoundError
+from app.core.errors import ConflictError, NotFoundError
 from app.models.account import Account
 from app.models.enums import InvoiceStatus
 from app.models.invoice import Invoice, Payment
@@ -30,7 +30,12 @@ from app.schemas.client_billing import (
 )
 from app.services.invoices import InvoiceService
 
-VISIBLE = (InvoiceStatus.ISSUED, InvoiceStatus.CANCELLED)
+# Issued invoices, and ones cancelled after being issued. A draft cancelled before it was
+# ever issued was never the customer's: it has no issued_by.
+VISIBLE = or_(
+    Invoice.status == InvoiceStatus.ISSUED,
+    and_(Invoice.status == InvoiceStatus.CANCELLED, Invoice.issued_by.is_not(None)),
+)
 
 
 class CustomerBillingService:
@@ -52,7 +57,7 @@ class CustomerBillingService:
         rows = list(
             self.session.scalars(
                 select(Invoice)
-                .where(Invoice.account_id.in_(accounts), Invoice.status.in_(VISIBLE))
+                .where(Invoice.account_id.in_(accounts), VISIBLE)
                 .order_by(Invoice.invoice_date.desc(), Invoice.reference.desc())
             )
         )
@@ -63,7 +68,7 @@ class CustomerBillingService:
             select(Invoice).where(
                 Invoice.id == invoice_id,
                 Invoice.account_id.in_(self._account_ids()),
-                Invoice.status.in_(VISIBLE),
+                VISIBLE,
             )
         )
         if row is None:
@@ -72,6 +77,24 @@ class CustomerBillingService:
         read.payments = self.payments(invoice_id=row.id)
         return read
 
+    def pdf(self, invoice_id: uuid.UUID) -> tuple[str, bytes]:
+        """The customer's own issued invoice; 404 for anything else."""
+        own = self.session.scalar(
+            select(Invoice.id).where(
+                Invoice.id == invoice_id,
+                Invoice.account_id.in_(self._account_ids()),
+                Invoice.status == InvoiceStatus.ISSUED,
+            )
+        )
+        if own is None:
+            raise NotFoundError("Invoice not found.")
+        try:
+            return self.invoices_service.pdf(own)
+        except ConflictError:  # its reason is for the property team
+            raise ConflictError(
+                "The PDF of this invoice is not ready yet. Contact the property team."
+            ) from None
+
     def payments(self, invoice_id: uuid.UUID | None = None) -> list[CustomerPayment]:
         accounts = self._account_ids()
         if not accounts:
@@ -79,7 +102,7 @@ class CustomerBillingService:
         statement = (
             select(Payment, Invoice.reference)
             .join(Invoice, Invoice.id == Payment.invoice_id)
-            .where(Payment.account_id.in_(accounts), Invoice.status.in_(VISIBLE))
+            .where(Payment.account_id.in_(accounts), VISIBLE)
             .order_by(Payment.paid_on.desc(), Payment.reference.desc())
         )
         if invoice_id is not None:
@@ -124,6 +147,7 @@ class CustomerBillingService:
             id=read.id,
             reference=read.reference,
             contract_reference=read.contract_reference,
+            booking_reference=read.booking_reference,
             status=read.status,
             payment_state=read.payment_state,
             invoice_date=read.invoice_date,

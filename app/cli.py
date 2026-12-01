@@ -3,6 +3,7 @@
     python -m app.cli grant-admin user@example.com
     python -m app.cli revoke-access user@example.com
     python -m app.cli list-users
+    python -m app.cli draft-monthly-invoices
     python -m app.cli purge-orphan-files [--delete] [--min-age-hours N]
 
 The user must already exist in Supabase Auth (dashboard > Authentication > Users).
@@ -113,6 +114,20 @@ def release_expired_holds() -> int:
     return 0
 
 
+def draft_monthly_invoices() -> int:
+    """Make the missing monthly invoice drafts (1 Dec 2026). Safe to repeat; issues nothing."""
+    from app.services.invoice_drafts import run_monthly_drafts
+
+    result = run_monthly_drafts()
+    for skipped in result.skipped:
+        print(f"Skipped {skipped.contract_reference}: {skipped.reason}")
+    print(
+        f"Made {len(result.created)} draft(s); {result.already_drafted} already made; "
+        f"{len(result.skipped)} skipped."
+    )
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(prog="python -m app.cli")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -124,7 +139,11 @@ def main() -> int:
     purge.add_argument("--min-age-hours", type=float, default=1.0)
     commands.add_parser("sync-meta-leads", help="import new Meta Ads leads (for a scheduler)")
     commands.add_parser("release-expired-holds", help="free spaces of expired contract holds")
+    commands.add_parser("draft-monthly-invoices", help="make missing monthly invoice drafts")
     args = parser.parse_args()
+
+    if args.command == "draft-monthly-invoices":
+        return draft_monthly_invoices()
 
     if args.command == "release-expired-holds":
         return release_expired_holds()

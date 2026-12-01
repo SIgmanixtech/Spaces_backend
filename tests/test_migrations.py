@@ -70,6 +70,37 @@ def migrations(migrated_database: None) -> Iterator[Config]:
         dispose_engine()
 
 
+def test_0028_keeps_invoices_and_refuses_to_lose_automatic_ones(migrations: Config) -> None:
+    command.downgrade(migrations, "0027")
+    dispose_engine()
+    with get_engine().begin() as connection:
+        tenant = connection.execute(
+            text("INSERT INTO tenants (name) VALUES ('Acme') RETURNING id")
+        ).scalar_one()
+        account = connection.execute(
+            text("INSERT INTO accounts (tenant_id) VALUES (:t) RETURNING id"), {"t": tenant}
+        ).scalar_one()
+        before = connection.execute(
+            text(
+                "INSERT INTO invoices (account_id, invoice_date) VALUES (:a, '2026-11-06')"
+                " RETURNING id, reference"
+            ),
+            {"a": account},
+        ).one()
+    command.upgrade(migrations, "0028")
+    dispose_engine()
+    with get_engine().begin() as connection:
+        after = connection.execute(
+            text("SELECT id, reference, booking_id, auto_key, issued_details FROM invoices")
+        ).one()
+        assert tuple(after) == (*before, None, None, None)
+        connection.execute(text("UPDATE invoices SET auto_key = 'MONTHLY:x:2026-12-01'"))
+    with pytest.raises(RuntimeError, match="Cannot downgrade past 0028"):
+        command.downgrade(migrations, "0027")
+    dispose_engine()
+    assert current_revision() == "0028"
+
+
 def insert_legacy_data(connection: Connection) -> None:
     """Rows shaped exactly as revision 0001 stores them: no floors, no hierarchy."""
     property_id = connection.execute(

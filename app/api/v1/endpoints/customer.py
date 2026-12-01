@@ -8,7 +8,7 @@ import uuid
 from datetime import UTC, datetime
 from typing import Annotated
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Response
 from sqlalchemy.orm import Session
 
 from app.api.dependencies import (
@@ -21,6 +21,7 @@ from app.api.dependencies import (
 from app.api.responses import NOT_FOUND, PROTECTED, VALIDATION_ERROR, _error
 from app.api.v1.endpoints.agreements import agreement_read
 from app.api.v1.endpoints.files import Storage, StorageFactory
+from app.api.v1.endpoints.invoices import pdf_response
 from app.core.errors import ForbiddenError, NotFoundError
 from app.core.security import TokenVerifier
 from app.models.agreement import BookingDocument, ContractDocument
@@ -524,6 +525,22 @@ def my_invoices(user: CurrentCustomer, session: DbSession) -> list[CustomerInvoi
 )
 def my_invoice(user: CurrentCustomer, session: DbSession, invoice_id: uuid.UUID) -> CustomerInvoice:
     return _billing(user, session).invoice(invoice_id)
+
+
+@router.get(
+    "/invoices/{invoice_id}/pdf",
+    response_class=Response,
+    responses={
+        **PROTECTED,
+        **NOT_FOUND,
+        200: {"content": {"application/pdf": {}}},
+        409: _error("The PDF is not ready yet."),
+    },
+    summary="One of my issued invoices as a PDF",
+)
+def my_invoice_pdf(user: CurrentCustomer, session: DbSession, invoice_id: uuid.UUID) -> Response:
+    """Only the customer's own ISSUED invoices; 404 for any other."""
+    return pdf_response(*_billing(user, session).pdf(invoice_id))
 
 
 @router.get(

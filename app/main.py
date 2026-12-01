@@ -1,5 +1,7 @@
 """FastAPI application factory."""
 
+import asyncio
+import contextlib
 import logging
 import time
 import uuid
@@ -23,9 +25,41 @@ CLIENT_API_PREFIX = "/client/api/v1"
 logger = logging.getLogger("app.request")
 
 
+MONTHLY_DRAFTS_EVERY_SECONDS = 6 * 60 * 60
+
+
+async def monthly_drafts_timer() -> None:
+    """Make the missing monthly invoice drafts now, then every few hours. Safe with
+    several copies of the app running: a contract month is only ever drafted once."""
+    from app.services.invoice_drafts import run_monthly_drafts
+
+    log = logging.getLogger("app.invoices")
+    while True:
+        try:
+            result = await asyncio.to_thread(run_monthly_drafts)
+            log.info(
+                "Monthly invoice drafts: %d made, %d already made, %d skipped",
+                len(result.created),
+                result.already_drafted,
+                len(result.skipped),
+            )
+        except Exception:
+            log.exception("Monthly invoice drafts failed; trying again later")
+        await asyncio.sleep(MONTHLY_DRAFTS_EVERY_SECONDS)
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+    timer = (
+        asyncio.create_task(monthly_drafts_timer())
+        if get_settings().monthly_invoice_drafts_enabled
+        else None
+    )
     yield
+    if timer is not None:
+        timer.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await timer
     dispose_engine()
 
 

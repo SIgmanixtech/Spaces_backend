@@ -81,6 +81,11 @@ class Settings(BaseSettings):
     # gateway is chosen and approved: without one a hold could never be paid.
     online_payments_enabled: bool = False
 
+    # Make monthly invoice DRAFTS for active contracts automatically: when the app starts,
+    # then every few hours (1 Dec 2026). Off unless set, so no environment starts by
+    # surprise. Admins can always make them from Accounts > Invoices. Never issues one.
+    monthly_invoice_drafts_enabled: bool = False
+
     @field_validator("business_timezone")
     @classmethod
     def _check_timezone(cls, value: str) -> str:

@@ -60,6 +60,7 @@ from app.schemas.common import ListQuery
 from app.services.allocations import AllocationConflict, AllocationEngine, booking_period
 from app.services.base import commit, flush, log_activity, require
 from app.services.hierarchy import Family, family
+from app.services.invoice_drafts import booking_changed, draft_for_booking
 from app.services.occupancy import (
     HOLDING_BOOKING_STATUSES,
     OPEN_BOOKING_STATUSES,
@@ -237,6 +238,13 @@ class BookingService:
         self.session.add(booking)
         flush(self.session)
         self._hold(booking)
+        if booking.status == BookingStatus.CONFIRMED:
+            # Made already confirmed: the same steps as confirming a request (1 Dec 2026).
+            from app.services.customer_journey import tenant_for_confirmed_booking
+
+            self.session.refresh(booking, ["reference"])
+            tenant_for_confirmed_booking(self.session, self.actor, booking)
+            draft_for_booking(self.session, self.actor, booking)
         self._log("created", booking, prop.id, f"for {space.name}")
         commit(self.session)
         return self.get(booking.id)
@@ -258,6 +266,8 @@ class BookingService:
             require(self.session, Tenant, tenant_id, "Tenant")
 
         rescheduled = (start_at, end_at) != (booking.start_at, booking.end_at)
+        new_tenant = tenant_id != booking.tenant_id
+        new_price = "quoted_total" in values
         if rescheduled:
             if end_at <= start_at:
                 raise BadRequestError("end_at must be after start_at.")
@@ -275,6 +285,15 @@ class BookingService:
         if rescheduled or "tenant_id" in values:
             flush(self.session)
             self._hold(booking)
+        if rescheduled or new_tenant or new_price:
+            what = (
+                "moved to another time"
+                if rescheduled
+                else "given another tenant"
+                if new_tenant
+                else "priced again"
+            )
+            booking_changed(self.session, self.actor, booking, what)
         self._log("rescheduled" if rescheduled else "updated", booking, booking.property_id)
         commit(self.session)
         return self.get(booking_id)
@@ -326,6 +345,7 @@ class BookingService:
         from app.services.customer_journey import tenant_for_confirmed_booking
 
         tenant_for_confirmed_booking(self.session, self.actor, booking)
+        draft_for_booking(self.session, self.actor, booking)
         return self._finish("confirmed", booking)
 
     def complete(self, booking_id: uuid.UUID) -> BookingRead:
@@ -346,6 +366,12 @@ class BookingService:
         allocation = self.engine.for_booking(booking.id)
         if allocation is not None:
             self.engine.release(allocation, "BOOKING_CANCELLED")
+        booking_changed(
+            self.session,
+            self.actor,
+            booking,
+            "turned into a contract" if action == "converted" else "cancelled",
+        )
         return self._finish(action, booking)
 
     # --- helpers ---------------------------------------------------------

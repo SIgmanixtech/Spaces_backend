@@ -7,6 +7,7 @@ Nothing financial is decided here (D5-D7 stay open):
 - A reviewed expense reaches at most one invoice, at its reviewed total (its amount plus
   the tax its agreed term gives, as on the Reimbursements screen); cancelling the invoice
   releases it.
+- Monthly and booking drafts are also made automatically (app/services/invoice_drafts.py).
 - DRAFT -> ISSUED -> CANCELLED (reason; only while no payment is recorded or verified).
 - Payments: against an issued invoice, RECORDED -> VERIFIED (counted) or REJECTED
   (reason). Never more than the invoice total; the same method and reference once.
@@ -57,6 +58,8 @@ from app.schemas.invoice import (
 from app.services.accounts import AccountService
 from app.services.base import commit, flush, log_activity
 from app.services.contracts import ContractService, group_members
+from app.services.invoice_drafts import last_maintenance, release_expenses
+from app.services.invoice_pdf import invoice_details, invoice_pdf
 from app.services.occupancy import business_today
 from app.services.reimbursements import tax_on
 
@@ -171,6 +174,13 @@ class InvoiceService:
                 )
             ).all()
         )
+        bookings = dict(
+            self.session.execute(
+                select(Booking.id, Booking.reference).where(
+                    Booking.id.in_({i.booking_id for i in invoices if i.booking_id})
+                )
+            ).all()
+        )
         out = []
         for i in invoices:
             total = totals[i.id]
@@ -190,6 +200,9 @@ class InvoiceService:
                     tenant_name=tenants.get(i.account_id, ""),
                     contract_id=i.contract_id,
                     contract_reference=contracts.get(i.contract_id) if i.contract_id else None,
+                    booking_id=i.booking_id,
+                    booking_reference=bookings.get(i.booking_id) if i.booking_id else None,
+                    automatic="BOOKING" if i.booking_id else "MONTHLY" if i.auto_key else None,
                     status=i.status,
                     payment_state=state,
                     invoice_date=i.invoice_date,
@@ -246,6 +259,11 @@ class InvoiceService:
 
     def get(self, invoice_id: uuid.UUID) -> InvoiceRead:
         return self._reads([self._invoice(invoice_id)])[0]
+
+    def pdf(self, invoice_id: uuid.UUID) -> tuple[str, bytes]:
+        """Any invoice as a PDF; a draft or cancelled one is marked as such."""
+        invoice = self._invoice(invoice_id)
+        return invoice.reference, invoice_pdf(self.session, invoice, self._reads([invoice])[0])
 
     def create(self, values: dict[str, Any]) -> InvoiceRead:
         account, tenant = self._account(values["account_id"])
@@ -370,6 +388,16 @@ class InvoiceService:
         the admin saves the lines."""
         invoice = self._invoice(invoice_id)
         account, tenant = self._account(invoice.account_id)
+        # An automatic draft already has its rent; offering it again invites charging twice.
+        saved = (
+            set(
+                self.session.scalars(
+                    select(InvoiceLine.category).where(InvoiceLine.invoice_id == invoice.id)
+                )
+            )
+            if invoice.auto_key
+            else set()
+        )
         out: list[LineSuggestion] = []
         if invoice.contract_id:
             contract = self.session.get(TenantOccupancy, invoice.contract_id)
@@ -377,6 +405,7 @@ class InvoiceService:
             rents = [m.monthly_rent for m in members]
             if (
                 contract
+                and ChargeCategory.SPACE_FEE not in saved
                 and contract.status == ContractStatus.ACTIVE
                 and all(r is not None for r in rents)
                 and rents
@@ -389,6 +418,22 @@ class InvoiceService:
                         amount=sum(rents),  # type: ignore[arg-type]
                         expense_id=None,
                         source=f"Contract {contract.reference}: agreed monthly rent",
+                    )
+                )
+            previous = last_maintenance(
+                self.session,
+                [m.id for m in members],
+                invoice.period_start or invoice.invoice_date,
+                invoice.currency,
+            )
+            if previous is not None and ChargeCategory.MAINTENANCE_FEE not in saved:
+                out.append(
+                    LineSuggestion(
+                        category=ChargeCategory.MAINTENANCE_FEE,
+                        description=f"Maintenance Fee, contract {contract.reference}",
+                        amount=previous[1],
+                        expense_id=None,
+                        source=f"As charged on {previous[0]}; check it still applies",
                     )
                 )
         contract_ids = (
@@ -444,6 +489,9 @@ class InvoiceService:
         invoice.status = InvoiceStatus.ISSUED.value
         invoice.issued_at = datetime.now(UTC)
         invoice.issued_by = self.actor.id
+        details = invoice_details(self.session, invoice)
+        if details is not None:
+            invoice.issued_details = details
         self._log(
             "invoices",
             "issued",
@@ -474,12 +522,7 @@ class InvoiceService:
         invoice.issued_at = invoice.issued_at or datetime.now(UTC)
         invoice.cancelled_at = datetime.now(UTC)
         invoice.cancel_reason = reason
-        for line in self.session.scalars(
-            select(InvoiceLine).where(
-                InvoiceLine.invoice_id == invoice.id, InvoiceLine.expense_id.is_not(None)
-            )
-        ):
-            line.expense_released = True  # the expense can be invoiced again
+        release_expenses(self.session, invoice.id)
         self._log(
             "invoices",
             "cancelled",
