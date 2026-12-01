@@ -12,7 +12,8 @@ invoice gets GST or a new number by itself.
   means none, so its total stays the sum of its lines.
 * invoices.invoice_number, number_gstin: the tax invoice number (INV 26-27-065), given when
   it is issued and never used twice for a GSTIN. reference stays the internal one.
-* invoice_series: the last number used by each GSTIN in each financial year.
+* invoice_series: the last number used by each GSTIN in each financial year. Row level
+  security keeps it out of Supabase's Data API.
 * company_profiles: the SAC codes to print, and the signature image.
 * invoices.seller_signature_path: the signature image as it was when issued.
 
@@ -84,6 +85,9 @@ def upgrade() -> None:
         ),
         sa.PrimaryKeyConstraint("gstin", "financial_year", name=op.f("pk_invoice_series")),
     )
+    # Supabase serves the public schema through its Data API. Without this, anyone with the
+    # public key could change the numbers. No policies: only the owner (the API) uses it.
+    op.execute(f"ALTER TABLE {SERIES} ENABLE ROW LEVEL SECURITY")
 
 
 def downgrade() -> None:

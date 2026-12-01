@@ -269,6 +269,9 @@ def test_0032_changes_no_invoice_and_refuses_to_lose_gst_or_numbers(
         ).one()
         assert tuple(after) == (*before, None, None, None, None, None)
         assert connection.execute(text("SELECT count(*) FROM invoice_series")).scalar() == 0
+        # Closed to Supabase's Data API; the owner still uses it (below).
+        protected = text("SELECT relrowsecurity FROM pg_class WHERE relname = 'invoice_series'")
+        assert connection.execute(protected).scalar() is True
     for wrong in (
         "gst_rate = 18",
         "gst_treatment = 'ADDITIONAL'",
