@@ -223,6 +223,14 @@ def coworking_values(
             )
             amount = Decimal(str(getattr(charge, "amount", 0)))
             extras[label] = extras.get(label, Decimal(0)) + amount
+    # What the contract itself says comes first, as on its invoices (1 Dec 2026), so the
+    # signed agreement and the invoices agree. The prices fill in only what it leaves out.
+    charges = [m.maintenance_charge for m in members if m.maintenance_charge is not None]
+    if charges:
+        maintenance = sum(charges, Decimal(0))
+    if contract.gst_treatment is not None:
+        treatment = TaxTreatment(contract.gst_treatment)
+        rates = {Decimal(contract.gst_rate or 0)}
     gst_rate = rates.pop() if len(rates) == 1 else None  # seats priced at different GST: ask
     tds_rate = Decimal(contract.tds_percent) if contract.tds_percent is not None else Decimal(0)
 
@@ -304,7 +312,9 @@ def coworking_values(
         "agreement_number": contract.reference,
         "agreement_start_date": long_date(contract.start_date),
         "agreement_end_date": long_date(contract.end_date),
-        "billing_frequency": "Monthly",
+        "billing_frequency": (contract.billing_frequency or "MONTHLY")
+        .replace("_", "-")
+        .capitalize(),
         "payment_due_date": (
             ordinal_day(contract.payment_due_day) if contract.payment_due_day else None
         ),

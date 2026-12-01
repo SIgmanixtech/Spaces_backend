@@ -265,6 +265,57 @@ def test_tejus_agreement_is_filled_from_records(
     assert changed.status_code == 409
 
 
+def test_the_agreement_prints_the_contracts_own_charges(
+    api: TestClient, hub: dict, storage: LocalStorage, db_session: Session
+) -> None:
+    """Changed on the contract after it was priced: the agreement must match the invoices."""
+    from app.services.coworking_terms import coworking_values
+
+    made = onboard(api, hub, setup_coworking(api, hub), **TERMS)
+    contract_id = made["contract"]["id"]
+    changed = api.patch(
+        f"{V1}/admin/contracts/{contract_id}",
+        json={
+            "maintenance_charge": "500",
+            "billing_frequency": "HALF_YEARLY",
+            "gst_treatment": "ADDITIONAL",
+            "gst_rate": "5",
+        },
+    )
+    assert changed.status_code == 200, changed.text
+    approved_template(api)
+    generated = api.post(f"{V1}/contracts/{contract_id}/agreement/documents")
+    assert generated.status_code == 201, generated.text
+    rows = table_rows(document_bytes(api, storage, generated.json()["id"]))
+    assert rows[0][4] == "GST 5%"  # the price says 18%
+    assert rows[1][3:6] == ["₹ 10,000.00", "₹ 500.00", "₹ 10,500.00"]
+    assert rows[2][1] == "Maintenance"
+    assert rows[2][3:6] == ["₹ 500.00", "₹ 25.00", "₹ 525.00"]
+
+    db_session.expire_all()
+    seats = list(
+        db_session.scalars(
+            select(TenantOccupancy)
+            .where(TenantOccupancy.tenant_id == made["tenant"]["id"])
+            .order_by(TenantOccupancy.reference)
+        )
+    )
+    values = coworking_values(
+        db_session,
+        seats[0],
+        seats,
+        prop=None,
+        building=None,
+        floor=None,
+        profile=None,
+        premises="",
+        address=None,
+        generated_on=seats[0].start_date,
+    )
+    assert values["billing_frequency"] == "Half-yearly"
+    assert (values["maintenance_amount"], values["gst_percentage"]) == ("500.00", "5")
+
+
 def test_missing_details_are_listed_not_guessed(
     api: TestClient, hub: dict, storage: LocalStorage
 ) -> None:
