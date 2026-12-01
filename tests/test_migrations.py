@@ -294,6 +294,109 @@ def test_0032_changes_no_invoice_and_refuses_to_lose_gst_or_numbers(
     assert current_revision() == "0031"
 
 
+def open_tables(connection: Connection) -> list[str]:
+    """Tables Supabase's Data API could reach: without row level security."""
+    return list(
+        connection.scalars(
+            text(
+                "SELECT relname FROM pg_class WHERE relnamespace = 'public'::regnamespace"
+                " AND relkind IN ('r', 'p') AND NOT relrowsecurity ORDER BY relname"
+            )
+        )
+    )
+
+
+def test_every_table_is_closed_to_the_data_api(migrations: Config) -> None:
+    """When this fails for a new table, its migration has to add
+    ALTER TABLE ... ENABLE ROW LEVEL SECURITY. Never add a policy just to pass it."""
+    with get_engine().connect() as connection:
+        assert open_tables(connection) == []
+        # No policy opens one again, and no view reads past the protection.
+        assert (
+            connection.scalar(text("SELECT count(*) FROM pg_policies WHERE schemaname = 'public'"))
+            == 0
+        )
+        assert (
+            connection.scalar(
+                text(
+                    "SELECT count(*) FROM pg_class WHERE relnamespace = 'public'::regnamespace"
+                    " AND relkind IN ('v', 'm', 'f')"
+                )
+            )
+            == 0
+        )
+        # Nor a function that runs with its owner's rights.
+        assert (
+            connection.scalar(
+                text(
+                    "SELECT count(*) FROM pg_proc WHERE pronamespace = 'public'::regnamespace"
+                    " AND prosecdef"
+                )
+            )
+            == 0
+        )
+
+
+def test_0033_closes_tables_keeps_rows_and_stays_on(migrations: Config) -> None:
+    command.downgrade(migrations, "0032")
+    dispose_engine()
+    with get_engine().begin() as connection:
+        # As on a database that really ran 0032: these tables were open.
+        tables = [table.name for table in Base.metadata.sorted_tables]
+        for table in ("invoices", "payments", "leads", "company_profiles"):
+            connection.execute(text(f"ALTER TABLE {table} DISABLE ROW LEVEL SECURITY"))
+        profile = connection.execute(
+            text("INSERT INTO company_profiles (legal_name) VALUES ('Acme') RETURNING *")
+        ).one()
+        assert len(open_tables(connection)) == 4
+
+    def as_public_role(connection: Connection, statement: str) -> list:
+        connection.execute(text("SET LOCAL ROLE data_api_test"))
+        try:
+            return list(connection.execute(text(statement)))
+        finally:
+            connection.execute(text("RESET ROLE"))
+
+    def with_public_role(connection: Connection) -> None:
+        # The rights Supabase gives anon; the role is gone when this is rolled back.
+        connection.execute(text("CREATE ROLE data_api_test NOLOGIN"))
+        connection.execute(text("GRANT USAGE ON SCHEMA public TO data_api_test"))
+        connection.execute(text("GRANT ALL ON ALL TABLES IN SCHEMA public TO data_api_test"))
+
+    read = "SELECT id FROM company_profiles"
+    with get_engine().connect() as connection:
+        with_public_role(connection)
+        assert len(as_public_role(connection, read)) == 1  # the problem
+        connection.rollback()
+
+    command.upgrade(migrations, "0033")
+    dispose_engine()
+    with get_engine().connect() as connection:
+        assert open_tables(connection) == []
+        with_public_role(connection)
+        for table in (*tables, "alembic_version"):
+            assert as_public_role(connection, f"SELECT 1 FROM {table}") == [], table
+        for change in (
+            "UPDATE company_profiles SET legal_name = 'Changed' RETURNING id",
+            "DELETE FROM company_profiles RETURNING id",
+        ):
+            assert as_public_role(connection, change) == []
+        with pytest.raises(DBAPIError, match="row-level security"), connection.begin_nested():
+            connection.execute(text("SET LOCAL ROLE data_api_test"))
+            connection.execute(text("INSERT INTO company_profiles (legal_name) VALUES ('X')"))
+        connection.rollback()
+    # The owner, which the backend connects as, still reads and changes everything.
+    with get_engine().begin() as connection:
+        assert connection.execute(text("SELECT * FROM company_profiles")).one() == profile
+        changed = connection.execute(text("UPDATE company_profiles SET legal_name = 'Acme 2'"))
+        assert changed.rowcount == 1
+
+    command.downgrade(migrations, "0032")  # going back never opens them again
+    dispose_engine()
+    with get_engine().connect() as connection:
+        assert open_tables(connection) == []
+
+
 def insert_legacy_data(connection: Connection) -> None:
     """Rows shaped exactly as revision 0001 stores them: no floors, no hierarchy."""
     property_id = connection.execute(
