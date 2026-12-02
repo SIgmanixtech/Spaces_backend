@@ -294,6 +294,91 @@ def test_0032_changes_no_invoice_and_refuses_to_lose_gst_or_numbers(
     assert current_revision() == "0031"
 
 
+def test_0034_moves_payments_to_allocations_and_refuses_to_lose_them(
+    migrations: Config,
+) -> None:
+    command.downgrade(migrations, "0033")
+    dispose_engine()
+    with get_engine().begin() as connection:
+        tenant = connection.execute(
+            text("INSERT INTO tenants (name) VALUES ('Acme') RETURNING id")
+        ).scalar_one()
+        account = connection.execute(
+            text("INSERT INTO accounts (tenant_id) VALUES (:t) RETURNING id"), {"t": tenant}
+        ).scalar_one()
+        invoice = connection.execute(
+            text(
+                "INSERT INTO invoices (account_id, invoice_date, status, issued_at)"
+                " VALUES (:a, '2026-11-01', 'ISSUED', now()) RETURNING id"
+            ),
+            {"a": account},
+        ).scalar_one()
+
+        def pay(ref: str) -> object:
+            return connection.execute(
+                text(
+                    "INSERT INTO payments (account_id, invoice_id, amount, paid_on, method,"
+                    " external_reference) VALUES (:a, :i, 250.50, '2026-11-02', 'UPI', :r)"
+                    " RETURNING id, reference, amount"
+                ),
+                {"a": account, "i": invoice, "r": ref},
+            ).one()
+
+        before = pay("UTR1")
+        # Allowed before 0034 on another invoice of the account: now a clash.
+        other = connection.execute(
+            text(
+                "INSERT INTO invoices (account_id, invoice_date, status, issued_at)"
+                " VALUES (:a, '2026-11-01', 'ISSUED', now()) RETURNING id"
+            ),
+            {"a": account},
+        ).scalar_one()
+        clash = connection.execute(
+            text(
+                "INSERT INTO payments (account_id, invoice_id, amount, paid_on, method,"
+                " external_reference) VALUES (:a, :i, 1, '2026-11-02', 'UPI', 'UTR1')"
+                " RETURNING reference"
+            ),
+            {"a": account, "i": other},
+        ).scalar_one()
+    with pytest.raises(RuntimeError, match=clash):
+        command.upgrade(migrations, "0034")
+    dispose_engine()
+    assert current_revision() == "0033"  # nothing was changed
+    with get_engine().begin() as connection:
+        connection.execute(
+            text("UPDATE payments SET external_reference = 'UTR2' WHERE reference = :r"),
+            {"r": clash},
+        )
+    command.upgrade(migrations, "0034")
+    dispose_engine()
+    with get_engine().begin() as connection:
+        rows = connection.execute(
+            text(
+                "SELECT p.id, p.reference, a.amount, a.invoice_id FROM payment_allocations a"
+                " JOIN payments p ON p.id = a.payment_id WHERE p.id = :p"
+            ),
+            {"p": before.id},
+        ).all()
+        assert [tuple(r) for r in rows] == [(*before, invoice)]
+        # A reversed payment keeps when it was verified; it cannot be without it.
+        connection.execute(
+            text(
+                "UPDATE payments SET status = 'REVERSED', verified_at = now(), reversed_at = now(),"
+                " reverse_reason = 'Bounced' WHERE id = :p"
+            ),
+            {"p": before.id},
+        )
+    with pytest.raises(DBAPIError), get_engine().begin() as connection:
+        connection.execute(
+            text("UPDATE payments SET verified_at = NULL WHERE id = :p"), {"p": before.id}
+        )
+    with pytest.raises(RuntimeError, match="Cannot downgrade past 0034"):
+        command.downgrade(migrations, "0033")
+    dispose_engine()
+    assert current_revision() == "0034"
+
+
 def open_tables(connection: Connection) -> list[str]:
     """Tables Supabase's Data API could reach: without row level security."""
     return list(
@@ -342,7 +427,15 @@ def test_0033_closes_tables_keeps_rows_and_stays_on(migrations: Config) -> None:
     dispose_engine()
     with get_engine().begin() as connection:
         # As on a database that really ran 0032: these tables were open.
-        tables = [table.name for table in Base.metadata.sorted_tables]
+        # Every table this revision has (later ones add more).
+        tables = list(
+            connection.scalars(
+                text(
+                    "SELECT relname FROM pg_class WHERE relnamespace = 'public'::regnamespace"
+                    " AND relkind = 'r'"
+                )
+            )
+        )
         for table in ("invoices", "payments", "leads", "company_profiles"):
             connection.execute(text(f"ALTER TABLE {table} DISABLE ROW LEVEL SECURITY"))
         profile = connection.execute(

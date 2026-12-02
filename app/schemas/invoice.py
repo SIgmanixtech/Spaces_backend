@@ -182,6 +182,21 @@ class LineSuggestion(ReadSchema):
     source: str = Field(description="Where it comes from (the contract, a reviewed expense).")
 
 
+class AllocationInput(InputSchema):
+    invoice_id: uuid.UUID
+    amount: Decimal = Field(gt=0, max_digits=12, decimal_places=2)
+
+
+class AllocationRead(ReadSchema):
+    id: uuid.UUID
+    invoice_id: uuid.UUID
+    invoice_reference: str = Field(description="The printed number, else the reference.")
+    amount: Decimal
+    removed_at: datetime | None = Field(description="Removed allocations are kept as history.")
+    remove_reason: str | None
+    created_at: datetime
+
+
 class PaymentCreate(InputSchema):
     amount: Decimal = Field(gt=0, max_digits=12, decimal_places=2)
     paid_on: date
@@ -192,23 +207,52 @@ class PaymentCreate(InputSchema):
     notes: str | None = Field(default=None, max_length=2000)
 
 
+class AccountPaymentCreate(PaymentCreate):
+    """A payment for an account, allocated now to some of its issued invoices, or later."""
+
+    currency: str = Field(default="INR", pattern=r"^[A-Z]{3}$")
+    allocations: list[AllocationInput] = Field(default_factory=list, max_length=50)
+
+
+class Allocate(AllocationInput):
+    pass
+
+
 class PaymentRead(ReadSchema):
     id: uuid.UUID
     reference: str
     account_id: uuid.UUID
     tenant_name: str
-    invoice_id: uuid.UUID
+    invoice_id: uuid.UUID | None = Field(
+        description="When it pays exactly one invoice; see allocations otherwise."
+    )
     invoice_reference: str
+    allocations: list[AllocationRead] = Field(default_factory=list)
+    allocated: Decimal = Field(default=Decimal(0), description="Allocations not removed.")
+    unallocated: Decimal = Field(
+        default=Decimal(0), description="Not allocated yet (recorded or verified payments)."
+    )
     amount: Decimal
     currency: str
     paid_on: date
     method: PaymentMethod
     external_reference: str | None
-    status: PaymentStatus
+    status: PaymentStatus = Field(
+        description="RECORDED: pending verification, not counted. VERIFIED: counted. "
+        "REJECTED: never counted. REVERSED: counted no longer."
+    )
     notes: str | None
+    recorded_by_name: str | None = None
     verified_at: datetime | None
+    verified_by_name: str | None = None
     rejected_at: datetime | None
+    rejected_by_name: str | None = None
     reject_reason: str | None
+    reversed_at: datetime | None = None
+    reversed_by_name: str | None = None
+    reverse_reason: str | None = None
+    has_proof: bool = False
+    proof_file_name: str | None = None
     created_at: datetime
 
 
@@ -224,6 +268,13 @@ class BalanceRead(ReadSchema):
     outstanding: Decimal
     open_invoices: int
     deposits_held: Decimal = Field(description="Agreed in approved contracts; not netted.")
+    unallocated_received: Decimal = Field(
+        default=Decimal(0),
+        description="Verified payments not allocated to an invoice. Not taken off outstanding.",
+    )
+    unallocated_pending: Decimal = Field(
+        default=Decimal(0), description="Recorded payments, not verified or allocated yet."
+    )
 
 
 class DepositRow(ReadSchema):

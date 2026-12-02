@@ -5,14 +5,17 @@ are never invoiced or paid here."""
 
 import uuid
 
-from fastapi import APIRouter, Response
+from fastapi import APIRouter, Response, UploadFile
 
 from app.api.dependencies import CurrentAdmin, DbSession, ListParams
 from app.api.responses import NOT_FOUND, PROTECTED, _error
-from app.api.v1.endpoints.files import StorageFactory
+from app.api.v1.endpoints.files import Storage, StorageFactory
 from app.models.enums import InvoiceStatus, PaymentStatus
+from app.schemas.agreement import LinkRead
 from app.schemas.common import Page
 from app.schemas.invoice import (
+    AccountPaymentCreate,
+    Allocate,
     BalanceRead,
     DepositRow,
     InvoiceCreate,
@@ -28,6 +31,7 @@ from app.schemas.invoice import (
 )
 from app.services.invoice_drafts import MonthlyDrafts
 from app.services.invoices import InvoiceService
+from app.services.payments import LINK_SECONDS, PROOF_MAX_BYTES, PaymentService
 
 router = APIRouter(tags=["Accounts billing"], responses=PROTECTED)
 STEP = {409: _error("Not allowed in the current status; the message says why.")}
@@ -190,9 +194,11 @@ def list_payments(
     account_id: uuid.UUID | None = None,
     invoice_id: uuid.UUID | None = None,
     status: PaymentStatus | None = None,
+    unallocated: bool = False,
 ) -> Page[PaymentRead]:
-    items, total = InvoiceService(session, admin).payments(
-        query, account_id=account_id, invoice_id=invoice_id, status=status
+    """``unallocated``: recorded or verified payments with money not allocated yet."""
+    items, total = PaymentService(session, admin).list(
+        query, account_id=account_id, invoice_id=invoice_id, status=status, unallocated=unallocated
     )
     return Page(items=items, total=total, page=query.page, page_size=query.page_size)
 
@@ -204,7 +210,7 @@ def list_payments(
     summary="Verify a recorded payment",
 )
 def verify_payment(admin: CurrentAdmin, session: DbSession, payment_id: uuid.UUID) -> PaymentRead:
-    return InvoiceService(session, admin).verify(payment_id)
+    return PaymentService(session, admin).verify(payment_id)
 
 
 @router.post(
@@ -216,7 +222,102 @@ def verify_payment(admin: CurrentAdmin, session: DbSession, payment_id: uuid.UUI
 def reject_payment(
     admin: CurrentAdmin, session: DbSession, payment_id: uuid.UUID, body: Reason
 ) -> PaymentRead:
-    return InvoiceService(session, admin).reject(payment_id, body.reason)
+    return PaymentService(session, admin).reject(payment_id, body.reason)
+
+
+@router.post(
+    "/accounts/{account_id}/payments",
+    response_model=PaymentRead,
+    status_code=201,
+    responses={**NOT_FOUND, **BAD, **STEP},
+    summary="Record a payment for an account, allocated now or later",
+)
+def record_account_payment(
+    admin: CurrentAdmin, session: DbSession, account_id: uuid.UUID, body: AccountPaymentCreate
+) -> PaymentRead:
+    """It counts once verified. Allocations never exceed the payment or what an invoice has
+    left; money not allocated is kept apart and never taken off what is owed."""
+    values = body.model_dump(exclude={"allocations"})
+    return PaymentService(session, admin).record(
+        account_id, values, [a.model_dump() for a in body.allocations]
+    )
+
+
+@router.get(
+    "/payments/{payment_id}", response_model=PaymentRead, responses=NOT_FOUND, summary="A payment"
+)
+def get_payment(admin: CurrentAdmin, session: DbSession, payment_id: uuid.UUID) -> PaymentRead:
+    return PaymentService(session, admin).get(payment_id)
+
+
+@router.post(
+    "/payments/{payment_id}/allocations",
+    response_model=PaymentRead,
+    status_code=201,
+    responses={**NOT_FOUND, **BAD, **STEP},
+    summary="Allocate part of a payment to an invoice",
+)
+def allocate_payment(
+    admin: CurrentAdmin, session: DbSession, payment_id: uuid.UUID, body: Allocate
+) -> PaymentRead:
+    return PaymentService(session, admin).allocate(payment_id, body.invoice_id, body.amount)
+
+
+@router.post(
+    "/payment-allocations/{allocation_id}/remove",
+    response_model=PaymentRead,
+    responses={**NOT_FOUND, **STEP},
+    summary="Remove an allocation (with a reason); it is kept as history",
+)
+def remove_allocation(
+    admin: CurrentAdmin, session: DbSession, allocation_id: uuid.UUID, body: Reason
+) -> PaymentRead:
+    return PaymentService(session, admin).remove_allocation(allocation_id, body.reason)
+
+
+@router.post(
+    "/payments/{payment_id}/reverse",
+    response_model=PaymentRead,
+    responses={**NOT_FOUND, **STEP},
+    summary="Reverse a verified payment that did not stay received (with a reason)",
+)
+def reverse_payment(
+    admin: CurrentAdmin, session: DbSession, payment_id: uuid.UUID, body: Reason
+) -> PaymentRead:
+    """Its invoices are owed again. It is never deleted."""
+    return PaymentService(session, admin).reverse(payment_id, body.reason)
+
+
+@router.put(
+    "/payments/{payment_id}/proof",
+    response_model=PaymentRead,
+    responses={**NOT_FOUND, **STEP, 400: _error("Not a PDF or image, or larger than 10 MB.")},
+    summary="Add or replace the proof of payment (until it is verified)",
+)
+def put_payment_proof(
+    admin: CurrentAdmin,
+    session: DbSession,
+    storage: Storage,
+    payment_id: uuid.UUID,
+    file: UploadFile,
+) -> PaymentRead:
+    return PaymentService(session, admin).set_proof(
+        payment_id, file.file.read(PROOF_MAX_BYTES + 1), file.filename, storage
+    )
+
+
+@router.get(
+    "/payments/{payment_id}/proof",
+    response_model=LinkRead,
+    responses=NOT_FOUND,
+    summary="A short-lived link to the proof of payment",
+)
+def get_payment_proof(
+    admin: CurrentAdmin, session: DbSession, storage: Storage, payment_id: uuid.UUID
+) -> LinkRead:
+    return LinkRead(
+        url=PaymentService(session, admin).proof_link(payment_id, storage), expires_in=LINK_SECONDS
+    )
 
 
 @router.get("/billing/balances", response_model=list[BalanceRead], summary="Balances by account")

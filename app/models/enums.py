@@ -451,12 +451,15 @@ class InvoiceStatus(StrEnum):
 
 
 class PaymentStatus(StrEnum):
-    """RECORDED (entered by an admin, not counted yet) -> VERIFIED (counted, BR-019) or
-    REJECTED (with a reason)."""
+    """RECORDED (entered by an admin, pending verification, not counted yet) -> VERIFIED
+    (counted, BR-019) or REJECTED (with a reason). A VERIFIED payment that did not stay
+    received (a bounced cheque, a returned transfer) becomes REVERSED, with a reason
+    (migration 0034)."""
 
     RECORDED = "RECORDED"
     VERIFIED = "VERIFIED"
     REJECTED = "REJECTED"
+    REVERSED = "REVERSED"
 
 
 class PaymentMethod(StrEnum):

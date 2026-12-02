@@ -8,8 +8,9 @@ Built without the open billing decisions (D5-D7), so nothing is invented:
   late fee or discount is calculated; the total is the sum of the lines (BR-018).
 - 1 Dec 2026 (migration 0032): an invoice can have GST, at the rate recorded on its
   contract or entered. Its total then adds it, rounded to the rupee (invoice_tax.py).
-- Payments are recorded against one issued invoice and count only once verified (BR-019);
-  the same reference is refused twice, and payments never exceed the invoice total.
+- Payments are recorded for an account and count only once verified (BR-019). Since
+  migration 0034 their allocations say which issued invoices they pay: one, several, part of
+  one, or none yet. Neither an invoice nor a payment is ever allocated more than it has.
 - Security deposits and advances are not invoiced or paid here (BR-010, BR-030).
 - Drafts are also made automatically, monthly and for bookings (1 Dec 2026, migration
   0028; app/services/invoice_drafts.py). An admin still checks and issues each one.
@@ -200,17 +201,32 @@ class Payment(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         enum_check("status", PaymentStatus),
         enum_check("method", PaymentMethod),
         CheckConstraint("amount > 0", name="amount_positive"),
+        # A reversed payment was verified first, and keeps when (migration 0034).
         CheckConstraint(
-            "(status = 'VERIFIED') = (verified_at IS NOT NULL)", name="verification_recorded"
+            "(status IN ('VERIFIED', 'REVERSED')) = (verified_at IS NOT NULL)",
+            name="verification_recorded",
         ),
         CheckConstraint(
             "(status = 'REJECTED') = (rejected_at IS NOT NULL AND reject_reason IS NOT NULL)",
             name="rejection_recorded",
         ),
-        # The same bank / UPI / cheque reference is refused twice for one invoice (BR-019).
+        CheckConstraint(
+            "(status = 'REVERSED') = (reversed_at IS NOT NULL AND reverse_reason IS NOT NULL)",
+            name="reversal_recorded",
+        ),
+        CheckConstraint(
+            "status <> 'REVERSED' OR verified_at IS NOT NULL", name="reversed_after_verified"
+        ),
+        CheckConstraint(
+            "(proof_path IS NULL) = (proof_sha256 IS NULL)"
+            " AND (proof_path IS NULL) = (proof_uploaded_at IS NULL)",
+            name="proof_complete",
+        ),
+        # The same bank / UPI / cheque reference is refused twice for one tenant account
+        # (BR-019; per invoice before migration 0034).
         Index(
             "uq_payments_external_reference",
-            "invoice_id",
+            "account_id",
             "method",
             "external_reference",
             unique=True,
@@ -230,9 +246,6 @@ class Payment(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     account_id: Mapped[uuid.UUID] = mapped_column(
         ForeignKey("accounts.id", ondelete="RESTRICT"), nullable=False, index=True
     )
-    invoice_id: Mapped[uuid.UUID] = mapped_column(
-        ForeignKey("invoices.id", ondelete="RESTRICT"), nullable=False, index=True
-    )
     amount: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False)
     currency: Mapped[str] = mapped_column(String(3), nullable=False, server_default="INR")
     paid_on: Mapped[date] = mapped_column(Date, nullable=False)
@@ -250,4 +263,57 @@ class Payment(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         ForeignKey("app_users.id", ondelete="SET NULL")
     )
     rejected_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    rejected_by: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("app_users.id", ondelete="SET NULL")
+    )
     reject_reason: Mapped[str | None] = mapped_column(Text)
+    reversed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    reversed_by: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("app_users.id", ondelete="SET NULL")
+    )
+    reverse_reason: Mapped[str | None] = mapped_column(Text)
+    # Proof of payment (a PDF or image), administrators only.
+    proof_path: Mapped[str | None] = mapped_column(String(500), unique=True)
+    proof_file_name: Mapped[str | None] = mapped_column(String(255))
+    proof_content_type: Mapped[str | None] = mapped_column(String(40))
+    proof_size_bytes: Mapped[int | None] = mapped_column(Integer)
+    proof_sha256: Mapped[str | None] = mapped_column(String(64))
+    proof_uploaded_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    proof_uploaded_by: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("app_users.id", ondelete="SET NULL")
+    )
+
+
+class PaymentAllocation(UUIDPrimaryKeyMixin, TimestampMixin, Base):
+    """How much of a payment pays one invoice (migration 0034). Removed, never deleted: a
+    removed allocation keeps who removed it, when and why. A payment counts towards an
+    invoice only while it is VERIFIED and the allocation is not removed."""
+
+    __tablename__ = "payment_allocations"
+    __table_args__ = (
+        CheckConstraint("amount > 0", name="amount_positive"),
+        CheckConstraint("(removed_at IS NULL) = (remove_reason IS NULL)", name="removal_recorded"),
+        Index(
+            "uq_payment_allocations_live",
+            "payment_id",
+            "invoice_id",
+            unique=True,
+            postgresql_where=text("removed_at IS NULL"),
+        ),
+    )
+
+    payment_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("payments.id", ondelete="RESTRICT"), nullable=False, index=True
+    )
+    invoice_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("invoices.id", ondelete="RESTRICT"), nullable=False, index=True
+    )
+    amount: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False)
+    created_by: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("app_users.id", ondelete="SET NULL")
+    )
+    removed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    removed_by: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("app_users.id", ondelete="SET NULL")
+    )
+    remove_reason: Mapped[str | None] = mapped_column(Text)

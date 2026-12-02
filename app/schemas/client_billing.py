@@ -24,11 +24,20 @@ class CustomerInvoiceLine(ReadSchema):
     amount: Decimal
 
 
+class CustomerAllocation(ReadSchema):
+    invoice_id: uuid.UUID
+    invoice_reference: str
+    amount: Decimal
+
+
 class CustomerPayment(ReadSchema):
     id: uuid.UUID
     reference: str
-    invoice_id: uuid.UUID
+    invoice_id: uuid.UUID | None = Field(description="When it pays exactly one invoice.")
     invoice_reference: str
+    allocations: list[CustomerAllocation] = Field(
+        default_factory=list, description="Which of my invoices it pays, and how much."
+    )
     amount: Decimal
     currency: str
     paid_on: date
@@ -36,7 +45,8 @@ class CustomerPayment(ReadSchema):
     external_reference: str | None
     status: PaymentStatus = Field(
         description="VERIFIED: confirmed by the property team. RECORDED: received, awaiting "
-        "verification (not counted as paid). REJECTED: not accepted."
+        "verification (not counted as paid). REJECTED: not accepted. REVERSED: confirmed, "
+        "then returned (not counted as paid)."
     )
     verified_at: datetime | None
     rejected_at: datetime | None

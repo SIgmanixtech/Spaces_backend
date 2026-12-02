@@ -25,7 +25,13 @@ from app.models.crm import (
     ProposalSpace,
 )
 from app.models.file import StoredFile
-from app.models.invoice import Invoice, InvoiceLine, InvoiceSeries, Payment
+from app.models.invoice import (
+    Invoice,
+    InvoiceLine,
+    InvoiceSeries,
+    Payment,
+    PaymentAllocation,
+)
 from app.models.layout import Layout
 from app.models.meta import MetaLeadEvent, MetaLeadForm
 from app.models.payment_hold import PaymentHold
@@ -73,6 +79,7 @@ __all__ = [
     "Proposal",
     "ProposalSpace",
     "Payment",
+    "PaymentAllocation",
     "Property",
     "PricingRule",
     "PropertyAmenity",

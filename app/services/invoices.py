@@ -10,8 +10,9 @@ Nothing financial is decided here (D5-D7 stay open):
   releases it.
 - Monthly and booking drafts are also made automatically (app/services/invoice_drafts.py).
 - DRAFT -> ISSUED -> CANCELLED (reason; only while no payment is recorded or verified).
-- Payments: against an issued invoice, RECORDED -> VERIFIED (counted) or REJECTED
-  (reason). Never more than the invoice total; the same method and reference once.
+- Payments (app/services/payments.py, migration 0034): recorded for an account and allocated
+  to its issued invoices; RECORDED -> VERIFIED (counted) or REJECTED, and VERIFIED ->
+  REVERSED. Never more than an invoice has left; the same reference once per account.
 - Deposits and advances are never invoiced, paid or netted here.
 History goes to the activity log (entity types "invoices" and "payments").
 """
@@ -36,10 +37,9 @@ from app.models.enums import (
     ChargeCategory,
     ContractStatus,
     InvoiceStatus,
-    PaymentStatus,
     ReimbursementStatus,
 )
-from app.models.invoice import Invoice, InvoiceLine, Payment
+from app.models.invoice import Invoice, InvoiceLine
 from app.models.property import Property
 from app.models.reimbursement import ReimbursementExpense, ReimbursementExpenseType
 from app.models.space import Space
@@ -79,6 +79,12 @@ from app.services.invoice_tax import (
     take_number,
 )
 from app.services.occupancy import business_today
+from app.services.payments import (
+    PaymentService,
+    account_unallocated,
+    invoice_payments,
+    live_allocations,
+)
 from app.services.reimbursements import tax_on
 from app.storage import ObjectStorage, StorageError
 
@@ -88,7 +94,6 @@ CATEGORY_LABEL = {
     ChargeCategory.REIMBURSEMENT_FEE: "Reimbursement Fee",
 }
 ZERO = Decimal("0.00")
-COUNTED = (PaymentStatus.RECORDED.value, PaymentStatus.VERIFIED.value)
 
 
 def _purpose(invoice: Invoice, categories: set[str]) -> Literal["LEASE", "MAINTENANCE"] | None:
@@ -176,12 +181,9 @@ class InvoiceService:
             amounts[(invoice_id, treatment, rate)].append(amount)
         for (invoice_id, treatment, rate), lines in amounts.items():
             totals[invoice_id] = invoice_totals(lines, treatment, rate).total
-        for invoice_id, status, amount in self.session.execute(
-            select(Payment.invoice_id, Payment.status, func.sum(Payment.amount))
-            .where(Payment.invoice_id.in_(ids), Payment.status.in_(COUNTED))
-            .group_by(Payment.invoice_id, Payment.status)
-        ):
-            (paid if status == PaymentStatus.VERIFIED else waiting)[invoice_id] += amount
+        counted, pending = invoice_payments(self.session, ids)
+        paid.update(counted)
+        waiting.update(pending)
         return totals, paid, waiting
 
     def _reads(self, invoices: list[Invoice]) -> list[InvoiceRead]:
@@ -622,15 +624,10 @@ class InvoiceService:
             raise BadRequestError("Give a reason.")
         if invoice.status == InvoiceStatus.CANCELLED:
             raise ConflictError(f"Invoice {invoice.reference} is already cancelled.")
-        live = self.session.scalar(
-            select(func.count())
-            .select_from(Payment)
-            .where(Payment.invoice_id == invoice.id, Payment.status.in_(COUNTED))
-        )
-        if live:
+        if live_allocations(self.session, invoice.id):
             raise ConflictError(
-                "The invoice has recorded or verified payments. Reject unverified ones first; "
-                "a verified payment keeps the invoice."
+                "Recorded or verified payments pay this invoice. Remove those allocations, or "
+                "reject the unverified payments, first."
             )
         invoice.status = InvoiceStatus.CANCELLED.value
         invoice.issued_at = invoice.issued_at or datetime.now(UTC)
@@ -646,172 +643,10 @@ class InvoiceService:
         commit(self.session)
         return self.get(invoice.id)
 
-    # --- payments ---------------------------------------------------------------------------
-
-    def _payment_reads(self, payments: list[Payment]) -> list[PaymentRead]:
-        if not payments:
-            return []
-        tenants = dict(
-            self.session.execute(
-                select(Account.id, Tenant.name)
-                .join(Tenant, Tenant.id == Account.tenant_id)
-                .where(Account.id.in_({p.account_id for p in payments}))
-            ).all()
-        )
-        invoices = dict(
-            self.session.execute(
-                select(Invoice.id, func.coalesce(Invoice.invoice_number, Invoice.reference)).where(
-                    Invoice.id.in_({p.invoice_id for p in payments})
-                )
-            ).all()
-        )
-        return [
-            PaymentRead(
-                id=p.id,
-                reference=p.reference,
-                account_id=p.account_id,
-                tenant_name=tenants.get(p.account_id, ""),
-                invoice_id=p.invoice_id,
-                invoice_reference=invoices.get(p.invoice_id, ""),
-                amount=p.amount,
-                currency=p.currency,
-                paid_on=p.paid_on,
-                method=p.method,
-                external_reference=p.external_reference,
-                status=p.status,
-                notes=p.notes,
-                verified_at=p.verified_at,
-                rejected_at=p.rejected_at,
-                reject_reason=p.reject_reason,
-                created_at=p.created_at,
-            )
-            for p in payments
-        ]
-
-    def payments(
-        self,
-        query: ListQuery,
-        *,
-        account_id: uuid.UUID | None = None,
-        invoice_id: uuid.UUID | None = None,
-        status: PaymentStatus | None = None,
-    ) -> tuple[list[PaymentRead], int]:
-        statement = (
-            select(Payment)
-            .join(Account, Account.id == Payment.account_id)
-            .join(Tenant, Tenant.id == Account.tenant_id)
-            .join(Invoice, Invoice.id == Payment.invoice_id)
-        )
-        for column, value in (
-            (Payment.account_id, account_id),
-            (Payment.invoice_id, invoice_id),
-            (Payment.status, status),
-        ):
-            if value is not None:
-                statement = statement.where(column == value)
-        if query.search:
-            statement = statement.where(
-                text_search(
-                    [
-                        Payment.reference,
-                        Payment.external_reference,
-                        Invoice.reference,
-                        Invoice.invoice_number,
-                        Tenant.name,
-                    ],
-                    query.search,
-                )
-            )
-        statement = statement.order_by(Payment.paid_on.desc(), Payment.created_at.desc())
-        rows, total = paginate_rows(self.session, statement, query)
-        return self._payment_reads([r[0] for r in rows]), total
+    # --- payments (app/services/payments.py) -------------------------------------------------
 
     def record_payment(self, invoice_id: uuid.UUID, values: dict[str, Any]) -> PaymentRead:
-        invoice = self._invoice(invoice_id, lock=True)
-        if invoice.status != InvoiceStatus.ISSUED:
-            raise ConflictError("Payments are recorded only against an issued invoice.")
-        if values["paid_on"] > business_today():
-            raise BadRequestError("The payment date cannot be in the future.")
-        reference = (values.get("external_reference") or "").strip() or None
-        if reference:
-            duplicate = self.session.scalar(
-                select(Payment.reference).where(
-                    Payment.invoice_id == invoice.id,
-                    Payment.method == values["method"],
-                    Payment.external_reference == reference,
-                    Payment.status != PaymentStatus.REJECTED,
-                )
-            )
-            if duplicate:
-                raise ConflictError(
-                    f"Payment {duplicate} already has this {values['method'].lower()} reference."
-                )
-        totals, paid, waiting = self._sums([invoice.id])
-        room = totals[invoice.id] - paid[invoice.id] - waiting[invoice.id]
-        if values["amount"] > room:
-            raise ConflictError(
-                f"That is more than is left to pay on {invoice.reference} "
-                f"({invoice.currency} {room}, counting payments awaiting verification)."
-            )
-        payment = Payment(
-            account_id=invoice.account_id,
-            invoice_id=invoice.id,
-            amount=values["amount"],
-            currency=invoice.currency,
-            paid_on=values["paid_on"],
-            method=values["method"],
-            external_reference=reference,
-            notes=(values.get("notes") or "").strip() or None,
-            recorded_by=self.actor.id,
-        )
-        self.session.add(payment)
-        flush(self.session)
-        self.session.refresh(payment, ["reference"])
-        self._log(
-            "payments",
-            "recorded",
-            payment.id,
-            f"Payment {payment.reference} of {payment.currency} {payment.amount} recorded on "
-            f"{invoice.reference}; it counts once verified.",
-        )
-        commit(self.session)
-        return self._payment_reads([payment])[0]
-
-    def _payment(self, payment_id: uuid.UUID) -> Payment:
-        payment = self.session.scalar(
-            select(Payment).where(Payment.id == payment_id).with_for_update()
-        )
-        if payment is None:
-            raise NotFoundError("Payment not found.")
-        if payment.status != PaymentStatus.RECORDED:
-            raise ConflictError(f"Payment {payment.reference} is already {payment.status.lower()}.")
-        return payment
-
-    def verify(self, payment_id: uuid.UUID) -> PaymentRead:
-        payment = self._payment(payment_id)
-        payment.status = PaymentStatus.VERIFIED.value
-        payment.verified_at = datetime.now(UTC)
-        payment.verified_by = self.actor.id
-        self._log("payments", "verified", payment.id, f"Payment {payment.reference} verified.")
-        commit(self.session)
-        return self._payment_reads([payment])[0]
-
-    def reject(self, payment_id: uuid.UUID, reason: str) -> PaymentRead:
-        payment = self._payment(payment_id)
-        reason = reason.strip()
-        if not reason:
-            raise BadRequestError("Give a reason.")
-        payment.status = PaymentStatus.REJECTED.value
-        payment.rejected_at = datetime.now(UTC)
-        payment.reject_reason = reason
-        self._log(
-            "payments",
-            "rejected",
-            payment.id,
-            f"Payment {payment.reference} rejected. Reason: {reason}",
-        )
-        commit(self.session)
-        return self._payment_reads([payment])[0]
+        return PaymentService(self.session, self.actor).record_for_invoice(invoice_id, values)
 
     # --- across accounts --------------------------------------------------------------------
 
@@ -869,6 +704,10 @@ class InvoiceService:
             row(account_of[tenant_id], currency)["deposits"] += deposit
         for a, _ in accounts:
             row(a.id, "INR")  # every account shows, even with nothing invoiced yet
+        # Received but not allocated: shown apart, never taken off what is owed.
+        unallocated = account_unallocated(self.session, ids)
+        for key in unallocated:
+            row(*key)
         return [
             BalanceRead(
                 account_id=account,
@@ -880,6 +719,8 @@ class InvoiceService:
                 outstanding=r["invoiced"] - r["paid"],
                 open_invoices=r["open"],
                 deposits_held=r["deposits"],
+                unallocated_received=unallocated.get((account, currency), (ZERO, ZERO))[0],
+                unallocated_pending=unallocated.get((account, currency), (ZERO, ZERO))[1],
             )
             for (account, currency), r in sorted(
                 rows.items(), key=lambda kv: (tenant_of[kv[0][0]].name.lower(), kv[0][1])

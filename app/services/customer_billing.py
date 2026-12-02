@@ -20,10 +20,11 @@ from sqlalchemy.orm import Session
 from app.core.errors import ConflictError, NotFoundError
 from app.models.account import Account
 from app.models.enums import InvoiceStatus
-from app.models.invoice import Invoice, Payment
+from app.models.invoice import Invoice, Payment, PaymentAllocation
 from app.models.tenant import Tenant
 from app.models.user import AppUser
 from app.schemas.client_billing import (
+    CustomerAllocation,
     CustomerDeposit,
     CustomerInvoice,
     CustomerInvoiceLine,
@@ -104,19 +105,49 @@ class CustomerBillingService:
         if not accounts:
             return []
         statement = (
-            select(Payment, func.coalesce(Invoice.invoice_number, Invoice.reference))
-            .join(Invoice, Invoice.id == Payment.invoice_id)
-            .where(Payment.account_id.in_(accounts), VISIBLE)
+            select(Payment)
+            .where(Payment.account_id.in_(accounts))
             .order_by(Payment.paid_on.desc(), Payment.reference.desc())
         )
         if invoice_id is not None:
-            statement = statement.where(Payment.invoice_id == invoice_id)
+            statement = statement.where(
+                Payment.id.in_(
+                    select(PaymentAllocation.payment_id).where(
+                        PaymentAllocation.invoice_id == invoice_id,
+                        PaymentAllocation.removed_at.is_(None),
+                    )
+                )
+            )
+        payments = list(self.session.scalars(statement))
+        # Only allocations that stand, to invoices the customer sees.
+        paying: dict[uuid.UUID, list[CustomerAllocation]] = {p.id: [] for p in payments}
+        for payment_id, invoice, number, amount in self.session.execute(
+            select(
+                PaymentAllocation.payment_id,
+                Invoice.id,
+                func.coalesce(Invoice.invoice_number, Invoice.reference),
+                PaymentAllocation.amount,
+            )
+            .join(Invoice, Invoice.id == PaymentAllocation.invoice_id)
+            .where(
+                PaymentAllocation.payment_id.in_(paying),
+                PaymentAllocation.removed_at.is_(None),
+                VISIBLE,
+            )
+            .order_by(PaymentAllocation.created_at)
+        ):
+            paying[payment_id].append(
+                CustomerAllocation(invoice_id=invoice, invoice_reference=number, amount=amount)
+            )
         return [
             CustomerPayment(
                 id=p.id,
                 reference=p.reference,
-                invoice_id=p.invoice_id,
-                invoice_reference=reference,
+                invoice_id=paying[p.id][0].invoice_id if len(paying[p.id]) == 1 else None,
+                invoice_reference=(
+                    paying[p.id][0].invoice_reference if len(paying[p.id]) == 1 else ""
+                ),
+                allocations=paying[p.id],
                 amount=p.amount,
                 currency=p.currency,
                 paid_on=p.paid_on,
@@ -126,7 +157,7 @@ class CustomerBillingService:
                 verified_at=p.verified_at,
                 rejected_at=p.rejected_at,
             )
-            for p, reference in self.session.execute(statement)
+            for p in payments
         ]
 
     def deposits(self) -> list[CustomerDeposit]:
