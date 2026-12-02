@@ -24,6 +24,7 @@ from app.models.space import Space
 from app.models.tenant import TenantOccupancy
 from app.schemas.space import SpaceRead
 from app.services.allocations import AllocationEngine
+from app.services.auto_layout import place_new
 from app.services.base import CrudService, commit, flush, one_transaction, require
 from app.services.locations import check_layout
 from app.services.occupancy import (
@@ -104,6 +105,8 @@ class SpaceService(CrudService[Space]):
         if existing is None:
             require(self.session, Property, values["property_id"], "Property")
             self._place_new(values)
+            # On its floor's layout straight away (2 Dec 2026); see auto_layout.py.
+            place_new(self.session, values)
         else:
             self._check_reclassification(values, existing)
         check_layout(self.session, values["property_id"], values.get("layout_id"))
@@ -258,6 +261,11 @@ class SpaceService(CrudService[Space]):
             workstation_values.update(width=columns, height=rows)
         with one_transaction(self.session):
             workstation = self.create(workstation_values)
+            if not placed and workstation.x is not None and workstation.y is not None:
+                # Put on its floor's layout when it was created (auto_layout.py): its chairs
+                # go inside it, one cell each.
+                placed = True
+                columns, rows = workstation.width or columns, workstation.height or rows
             made = []
             for i in range(chairs):
                 made.append(
