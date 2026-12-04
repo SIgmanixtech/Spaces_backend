@@ -19,9 +19,13 @@ Space (``SpaceStatus``)
     A space also takes the status of any space containing it, when that is the
     stronger of the two (in the order above): a desk inside an occupied portion
     is OCCUPIED, one inside a booked portion is BOOKED, one inside a closed
-    portion is UNAVAILABLE. A container does not take its contents' status: a
-    portion with one booked desk is not booked as a whole, though booking it
-    for that time is refused.
+    portion is UNAVAILABLE.
+
+    A container is taken when everything inside it is (owner request of 4 Dec
+    2026): a floor whose two portions are both occupied is OCCUPIED. It shows the
+    freest of its contents, so one occupied and one reserved portion make it
+    RESERVED. While anything inside is free it stays AVAILABLE, though booking it
+    whole for a time when part of it is held is refused.
 """
 
 import uuid
@@ -179,9 +183,20 @@ def space_statuses(
         return {}
     now = now or datetime.now(UTC)
     parents = parent_map(session, [space.id for space in spaces])
-    # The spaces asked about and every space containing them.
-    family_ids = list(parents)
     property_ids = list({space.property_id for space in spaces})
+    # The rentable spaces inside each space, to tell whether a container is all taken.
+    children: dict[uuid.UUID, list[uuid.UUID]] = defaultdict(list)
+    for child_id, parent_id in session.execute(
+        select(Space.id, Space.parent_space_id).where(
+            Space.property_id.in_(property_ids),
+            Space.archived_at.is_(None),
+            Space.is_rentable.is_(True),
+            Space.parent_space_id.is_not(None),
+        )
+    ):
+        children[parent_id].append(child_id)
+    # The spaces asked about, every space containing them and every space inside them.
+    family_ids = list(set(parents) | {c for kids in children.values() for c in kids})
 
     inactive = set(
         session.scalars(
@@ -229,9 +244,29 @@ def space_statuses(
             return SpaceStatus.RESERVED
         return SpaceStatus.AVAILABLE
 
+    contents_memo: dict[uuid.UUID, SpaceStatus | None] = {}
+
+    def contents(space_id: uuid.UUID) -> SpaceStatus | None:
+        """The freest of what is inside, each by its own holds and its contents; None
+        when nothing rentable is inside."""
+        if space_id not in contents_memo:
+            contents_memo[space_id] = None  # guards a loop in bad data
+            kids = [
+                min(
+                    [own(k), *([c] if (c := contents(k)) is not None else [])],
+                    key=_STATUS_ORDER.index,
+                )
+                for k in children.get(space_id, [])
+            ]
+            contents_memo[space_id] = max(kids, key=_STATUS_ORDER.index) if kids else None
+        return contents_memo[space_id]
+
     result: dict[uuid.UUID, SpaceStatus] = {}
     for space in spaces:
         candidates = [own(space_id) for space_id in [space.id, *chain(parents, space.id)]]
+        inside = contents(space.id)
+        if inside is not None:
+            candidates.append(inside)
         if space.operational_status != SpaceOperationalStatus.ACTIVE:
             candidates.append(SpaceStatus.UNAVAILABLE)
         if space.property_id in occupied_properties:

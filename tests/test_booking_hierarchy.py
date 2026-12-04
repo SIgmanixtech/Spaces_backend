@@ -134,7 +134,9 @@ def test_a_closed_portion_closes_its_desks(api: TestClient, floor5: dict) -> Non
     assert api.get(f"{V1}/spaces/{floor5['desk']['id']}").json()["status"] == "UNAVAILABLE"
 
 
-def test_statuses_flow_down_but_not_up(api: TestClient, floor5: dict) -> None:
+def test_statuses_flow_down_and_up_only_when_everything_inside_is_taken(
+    api: TestClient, floor5: dict
+) -> None:
     now = datetime.now(UTC)
     post(
         api, "bookings", booking_body(floor5["5A"], now - timedelta(minutes=1), status="CONFIRMED")
@@ -145,8 +147,45 @@ def test_statuses_flow_down_but_not_up(api: TestClient, floor5: dict) -> None:
 
     assert status("5A") == "BOOKED"
     assert status("desk") == "BOOKED"  # inside a booked portion
-    assert status("root") == "AVAILABLE"  # the floor is not booked as a whole
+    assert status("root") == "AVAILABLE"  # 5B is still free
     assert status("5B") == "AVAILABLE"
+    # Both portions taken (4 Dec 2026): the floor is too, as free as its freest part.
+    occupy(api, floor5["5B"])
+    assert status("5B") == "OCCUPIED"
+    assert status("root") == "BOOKED"
+
+
+def occupy(api: TestClient, space: dict) -> None:
+    tenant = post(api, "tenants", {"name": f"Tenant of {space['name']}"})
+    post(
+        api,
+        f"tenants/{tenant['id']}/occupancies",
+        {
+            "property_id": space["property_id"],
+            "space_id": space["id"],
+            "start_date": date.today().isoformat(),
+        },
+    )
+
+
+def test_a_floor_whose_portions_are_both_occupied_is_occupied(
+    api: TestClient, floor5: dict
+) -> None:
+    """Owner question of 4 Dec 2026: both portions taken, so the floor is not available."""
+    occupy(api, floor5["5A"])
+    floor = api.get(f"{V1}/spaces/{floor5['root']['id']}").json()
+    assert floor["status"] == "AVAILABLE"  # 5B is free
+    occupy(api, floor5["5B"])
+    floor = api.get(f"{V1}/spaces/{floor5['root']['id']}").json()
+    assert floor["status"] == "OCCUPIED"
+    listed = api.get(f"{V1}/spaces", params={"property_id": floor5["root"]["property_id"]}).json()
+    assert {i["name"]: i["status"] for i in listed["items"]} == {  # the list leaves out floors
+        "Portion 5A": "OCCUPIED",
+        "Portion 5B": "OCCUPIED",
+        "Desk 1": "OCCUPIED",
+    }
+    # And booking the floor whole is still refused, as before.
+    post(api, "bookings", booking_body(floor5["root"]), 409)
 
 
 def test_simultaneous_portion_and_desk_requests_never_both_succeed(
@@ -195,3 +234,28 @@ def test_simultaneous_portion_and_desk_requests_never_both_succeed(
         assert sorted(outcomes) == ["booked", "conflict"], number
 
     assert db_session.query(Booking).count() == rounds
+
+
+def test_booking_the_whole_floor_books_everything_in_it_and_both_portions_book_the_floor(
+    api: TestClient, floor5: dict
+) -> None:
+    """Owner questions of 4 Dec 2026, both ways round."""
+    now = datetime.now(UTC)
+
+    def status(name: str) -> str:
+        return api.get(f"{V1}/spaces/{floor5[name]['id']}").json()["status"]
+
+    # The whole floor booked: everything in it is booked, and nothing in it can be booked.
+    whole = post(api, "bookings", booking_body(floor5["root"], now - timedelta(minutes=1)))
+    assert [status(n) for n in ("root", "5A", "5B", "desk")] == ["BOOKED"] * 4
+    post(api, "bookings", booking_body(floor5["5A"], now + timedelta(minutes=5)), 409)
+    post(api, "bookings", booking_body(floor5["desk"], now + timedelta(minutes=5)), 409)
+    cancelled = api.post(f"{V1}/bookings/{whole['id']}/cancel", json={"reason": "Test"})
+    assert cancelled.status_code == 200, cancelled.text
+    assert status("root") == "AVAILABLE"
+
+    # Both portions booked: the floor is booked too, and cannot be booked whole.
+    for name in ("5A", "5B"):
+        post(api, "bookings", booking_body(floor5[name], now - timedelta(minutes=1)))
+    assert status("root") == "BOOKED"
+    post(api, "bookings", booking_body(floor5["root"], now + timedelta(minutes=5)), 409)
