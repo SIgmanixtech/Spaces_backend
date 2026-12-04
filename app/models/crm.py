@@ -6,8 +6,10 @@ or one created from the lead); that gives no client-app access and creates no co
 account. A lead with at least one proposal that is not withdrawn is a prospect (derived,
 not a stage).
 Duplicates are only warned about, so the normalised match keys below are indexed but not
-unique. Stages stored here are the three an administrator sets by hand; the later ones are
-read from contract and activation records when those phases exist.
+unique. Stages stored here are the sales stages (LeadStage); the later ones are read from
+contract and activation records. A lead can be declined (with a reason) or put on hold
+(with a date to check back), and reopened. Each contact with the lead (a call, message,
+visit...) is kept as it was logged and never edited (migration 0035).
 """
 
 import uuid
@@ -38,6 +40,10 @@ from sqlalchemy.orm import Mapped, mapped_column
 from app.db.base import Base
 from app.models.enums import (
     BillingPeriod,
+    ContactChannel,
+    ContactOutcome,
+    DeclineReason,
+    LeadClosure,
     LeadImportFileType,
     LeadSource,
     LeadStage,
@@ -70,6 +76,15 @@ class Lead(UUIDPrimaryKeyMixin, TimestampMixin, Base):
             name="budget",
         ),
         CheckConstraint("currency ~ '^[A-Z]{3}$'", name="currency_code"),
+        enum_check("closed_status", LeadClosure),
+        enum_check("decline_reason", DeclineReason),
+        CheckConstraint(
+            "(closed_status IS NULL) = (closed_at IS NULL)"
+            " AND (COALESCE(closed_status, '') = 'DECLINED') = (decline_reason IS NOT NULL)"
+            " AND (COALESCE(closed_status, '') = 'ON_HOLD') = (hold_until IS NOT NULL)"
+            " AND (COALESCE(decline_reason, '') <> 'OTHER' OR closed_note IS NOT NULL)",
+            name="closure_complete",
+        ),
     )
 
     reference: Mapped[str] = mapped_column(
@@ -128,6 +143,16 @@ class Lead(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         ForeignKey("tenants.id", ondelete="RESTRICT"), index=True
     )
     tenant_linked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # Out of the open pipeline (migration 0035): declined with a reason, or on hold until a
+    # date to check back. Reopening clears these; the history keeps them.
+    closed_status: Mapped[str | None] = mapped_column(String(16), index=True)
+    decline_reason: Mapped[str | None] = mapped_column(String(24))
+    closed_note: Mapped[str | None] = mapped_column(Text)
+    hold_until: Mapped[date | None] = mapped_column(Date)
+    closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    closed_by: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("app_users.id", ondelete="SET NULL")
+    )
     tenant_linked_by: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("app_users.id", ondelete="SET NULL")
     )
@@ -213,6 +238,34 @@ class LeadTask(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         ForeignKey("app_users.id", ondelete="SET NULL")
     )
     updated_by: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("app_users.id", ondelete="SET NULL")
+    )
+
+
+class LeadContact(UUIDPrimaryKeyMixin, CreatedAtMixin, Base):
+    """One contact with a lead: how, the result, what they said, and the next follow-up
+    (owner request of 3 Dec 2026, migration 0035). Kept as logged: never edited or deleted;
+    a mistake is put right by logging another contact."""
+
+    __tablename__ = "lead_contacts"
+    __table_args__ = (
+        enum_check("channel", ContactChannel),
+        enum_check("outcome", ContactOutcome),
+        CheckConstraint("outcome = 'NO_ANSWER' OR summary IS NOT NULL", name="summary_given"),
+        Index("ix_lead_contacts_lead_when", "lead_id", "contacted_at"),
+    )
+
+    lead_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("leads.id", ondelete="RESTRICT"), nullable=False
+    )
+    channel: Mapped[str] = mapped_column(String(16), nullable=False)
+    outcome: Mapped[str] = mapped_column(String(24), nullable=False)
+    contacted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    summary: Mapped[str | None] = mapped_column(Text)
+    follow_up_task_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("lead_tasks.id", ondelete="SET NULL")
+    )
+    created_by: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("app_users.id", ondelete="SET NULL")
     )
 

@@ -41,6 +41,18 @@ from app.services.rental_policy import TERM_MONTHS, Duration, can_request_contra
 
 # A lead past these stages has its contract; another request for the space is fine then.
 DONE = ("CONTRACT_COMPLETED", "TENANT_ACTIVATED")
+# What a customer sees of their request (3 Dec 2026): the sales stages are the property
+# team's own, so they are shown in plain words; the contract stages as they are.
+CUSTOMER_LABEL = {
+    "LEAD_CREATED": "Received",
+    "CONTACTED": "In discussion",
+    "INTERESTED": "In discussion",
+    "SITE_VISIT": "In discussion",
+    "NEGOTIATING": "In discussion",
+    "PROPOSAL_SENT": "Proposal sent",
+    "SPACE_SELECTED": "Space agreed",
+}
+CLOSED_LABEL = {"DECLINED": "Closed", "ON_HOLD": "On hold"}
 
 
 def add_months(day: date, months: int) -> date:
@@ -124,7 +136,8 @@ class CustomerRentalService:
             interest = self._interest(lead.id)
             if interest is not None and interest.space_id == space.id:
                 stage = pipeline_stages(self.session, [lead])[lead.id]
-                if stage not in DONE:
+                # A declined request is over: the customer may ask again.
+                if stage not in DONE and lead.closed_status != "DECLINED":
                     raise ConflictError(
                         f"You already asked for {space.name} ({lead.reference}). The property "
                         "team will contact you."
@@ -132,7 +145,12 @@ class CustomerRentalService:
         from app.services.customer_journey import customer_lead
 
         own = customer_lead(self.session, self.user)
-        if own is not None and self._interest(own.id) is None and own.stage == "LEAD_CREATED":
+        if (
+            own is not None
+            and self._interest(own.id) is None
+            and own.stage == "LEAD_CREATED"
+            and own.closed_status is None
+        ):
             # The customer's sign-up lead becomes this request.
             for key, value in {
                 "property_id": prop.id,
@@ -238,6 +256,8 @@ class CustomerRentalService:
             months=lead.requested_term_months,
             start_date=lead.desired_start_date,
             stage=stage,
-            stage_label=LABEL.get(stage, stage),
+            stage_label=CLOSED_LABEL.get(lead.closed_status or "")
+            or CUSTOMER_LABEL.get(stage)
+            or LABEL.get(stage, stage),
             created_at=lead.created_at,
         )

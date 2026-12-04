@@ -8,6 +8,7 @@ from fastapi import APIRouter, Query
 
 from app.api.dependencies import CurrentAdmin, DbSession, ListParams
 from app.api.responses import NOT_FOUND, PROTECTED, _error
+from app.models.enums import ContractCategory
 from app.schemas.common import Page
 from app.schemas.contract import (
     BookingConvert,
@@ -16,6 +17,7 @@ from app.schemas.contract import (
     ContractCreate,
     ContractExtend,
     ContractHold,
+    ContractPipeline,
     ContractRead,
     ContractReason,
     ContractRenew,
@@ -65,6 +67,21 @@ def list_contracts(
         completed=completed,
     )
     return Page(items=items, total=total, page=query.page, page_size=query.page_size)
+
+
+@router.get(
+    "/pipeline", response_model=ContractPipeline, summary="Contracts by stage, for the board"
+)
+def contract_pipeline(
+    admin: CurrentAdmin,
+    session: DbSession,
+    property_id: uuid.UUID | None = None,
+    category: ContractCategory | None = None,
+) -> ContractPipeline:
+    """Draft -> Agreement Ready -> Sent for Signing -> Signed -> Active -> Expiring, then the
+    ended ones. Read only: nothing moves here. Each card says what is needed next. A
+    several-seat contract is one card. At most 50 cards a column, with its total."""
+    return ContractService(session, admin).board(property_id=property_id, category=category)
 
 
 @router.get(

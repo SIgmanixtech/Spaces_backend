@@ -17,6 +17,7 @@ from app.models.building import Building, Floor
 from app.models.company import CompanyProfile
 from app.models.crm import (
     Lead,
+    LeadContact,
     LeadImportBatch,
     LeadInterest,
     LeadNote,
@@ -73,6 +74,7 @@ __all__ = [
     "LeadImportBatch",
     "LeadInterest",
     "LeadNote",
+    "LeadContact",
     "LeadTask",
     "MetaLeadEvent",
     "MetaLeadForm",

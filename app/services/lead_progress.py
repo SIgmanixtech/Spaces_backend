@@ -37,8 +37,12 @@ CONTRACT_COMPLETED = "CONTRACT_COMPLETED"
 TENANT_ACTIVATED = "TENANT_ACTIVATED"
 PIPELINE = [s.value for s in LeadStage] + [CONTRACT_PREPARED, CONTRACT_COMPLETED, TENANT_ACTIVATED]
 LABEL = {
-    LeadStage.LEAD_CREATED.value: "Lead Created",
-    LeadStage.LEAD_REVIEWED.value: "Lead Reviewed",
+    LeadStage.LEAD_CREATED.value: "New",
+    LeadStage.CONTACTED.value: "Contacted",
+    LeadStage.INTERESTED.value: "Interested",
+    LeadStage.SITE_VISIT.value: "Site Visit",
+    LeadStage.PROPOSAL_SENT.value: "Proposal Sent",
+    LeadStage.NEGOTIATING.value: "Negotiating",
     LeadStage.SPACE_SELECTED.value: "Space Selected",
     CONTRACT_PREPARED: "Contract Prepared",
     CONTRACT_COMPLETED: "Contract Completed",

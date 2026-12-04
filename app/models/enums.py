@@ -375,13 +375,54 @@ class LeadSource(StrEnum):
 
 
 class LeadStage(StrEnum):
-    """The stages an administrator sets by hand (BR-006, Phase 3A). They move forward one
-    at a time. Contract Prepared, Contract Completed and Tenant Activated come from contract
-    and activation records in later phases and are not stored here."""
+    """The sales stages stored on a lead, in order (owner request of 3 Dec 2026, migration
+    0035; before it: Lead Created -> Lead Reviewed -> Space Selected). An administrator may
+    move a lead to any of them; Contacted is also set by the first contact that reached the
+    lead, and Proposal Sent when a proposal is sent. A contract is made only from Space
+    Selected. Contract Prepared, Contract Completed and Tenant Activated come from contract
+    and activation records and are not stored here (lead_progress.py)."""
 
-    LEAD_CREATED = "LEAD_CREATED"
-    LEAD_REVIEWED = "LEAD_REVIEWED"
+    LEAD_CREATED = "LEAD_CREATED"  # shown as "New"
+    CONTACTED = "CONTACTED"
+    INTERESTED = "INTERESTED"
+    SITE_VISIT = "SITE_VISIT"
+    PROPOSAL_SENT = "PROPOSAL_SENT"
+    NEGOTIATING = "NEGOTIATING"
     SPACE_SELECTED = "SPACE_SELECTED"
+
+
+class LeadClosure(StrEnum):
+    """A lead taken out of the open pipeline (migration 0035). Reopening clears it; the
+    history keeps every step. Nothing is deleted."""
+
+    DECLINED = "DECLINED"
+    ON_HOLD = "ON_HOLD"
+
+
+class DeclineReason(StrEnum):
+    TOO_EXPENSIVE = "TOO_EXPENSIVE"
+    LOCATION = "LOCATION"
+    CHOSE_ANOTHER = "CHOSE_ANOTHER"
+    NO_RESPONSE = "NO_RESPONSE"
+    REQUIREMENT_CHANGED = "REQUIREMENT_CHANGED"
+    OTHER = "OTHER"  # needs a note
+
+
+class ContactChannel(StrEnum):
+    CALL = "CALL"
+    WHATSAPP = "WHATSAPP"
+    EMAIL = "EMAIL"
+    VISIT = "VISIT"
+    MEETING = "MEETING"
+
+
+class ContactOutcome(StrEnum):
+    REACHED = "REACHED"
+    NO_ANSWER = "NO_ANSWER"
+    CALL_BACK = "CALL_BACK"
+    INTERESTED = "INTERESTED"
+    NOT_INTERESTED = "NOT_INTERESTED"
+    SITE_VISIT_BOOKED = "SITE_VISIT_BOOKED"
 
 
 class ProposalStatus(StrEnum):

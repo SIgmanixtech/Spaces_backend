@@ -147,7 +147,7 @@ def test_proposals_can_be_made_at_any_stage_and_make_a_prospect(api: TestClient,
     assert api.get(f"{CRM}/leads/{fresh['id']}").json()["stage"] == "LEAD_CREATED"
 
     later = lead(api, company_name="Beta LLP")
-    for stage in ("LEAD_REVIEWED", "SPACE_SELECTED"):
+    for stage in ("NEGOTIATING", "SPACE_SELECTED"):
         api.post(f"{CRM}/leads/{later['id']}/stage", json={"stage": stage})
     propose(api, later["id"], property_id=hub["property"]["id"])
 

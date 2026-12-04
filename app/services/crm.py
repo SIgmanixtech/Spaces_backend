@@ -1,9 +1,13 @@
 """CRM core (Phase 3A): leads, interests, notes, follow-up tasks and duplicate warnings.
 
 Rules (docs/BUSINESS_RULES.md):
-- BR-006: stages move forward in order. Here, only the three an administrator sets:
-  Lead Created -> Lead Reviewed -> Space Selected, one step at a time. The later stages
-  come from contract and activation records (Phases 4-5) and are never set here.
+- BR-006, as changed by the owner on 3 Dec 2026: the sales stages New -> Contacted ->
+  Interested -> Site Visit -> Proposal Sent -> Negotiating -> Space Selected. An admin may
+  move an open lead to any of them, forward or back, until a contract decides its stage.
+  Contacted is also set by the first logged contact that reached the lead, and Proposal
+  Sent when a proposal is sent (advance_stage, forward only). The later stages come from
+  contract and activation records and are never set here. Declined and on-hold leads are
+  in lead_pipeline.py.
 - BR-008: every lead keeps its source; possible duplicates by phone, email or company,
   against other leads and existing tenants, are warned about and never merged, refused or
   changed. No name matching.
@@ -28,7 +32,7 @@ from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 from app.core.errors import BadRequestError, ConflictError, NotFoundError
-from app.models.crm import Lead, LeadInterest, LeadNote, LeadTask
+from app.models.crm import Lead, LeadContact, LeadInterest, LeadNote, LeadTask
 from app.models.enums import LeadSource, LeadStage, UserRole
 from app.models.property import Property
 from app.models.space import Space
@@ -48,10 +52,14 @@ from app.services.base import commit, flush, log_activity
 from app.services.occupancy import business_today
 from app.services.proposals import is_prospect_clause
 
-STAGE_ORDER = [LeadStage.LEAD_CREATED, LeadStage.LEAD_REVIEWED, LeadStage.SPACE_SELECTED]
+STAGE_ORDER = list(LeadStage)
 STAGE_LABEL = {
-    LeadStage.LEAD_CREATED: "Lead Created",
-    LeadStage.LEAD_REVIEWED: "Lead Reviewed",
+    LeadStage.LEAD_CREATED: "New",
+    LeadStage.CONTACTED: "Contacted",
+    LeadStage.INTERESTED: "Interested",
+    LeadStage.SITE_VISIT: "Site Visit",
+    LeadStage.PROPOSAL_SENT: "Proposal Sent",
+    LeadStage.NEGOTIATING: "Negotiating",
     LeadStage.SPACE_SELECTED: "Space Selected",
 }
 SOURCE_LABEL = {
@@ -114,6 +122,33 @@ def _company_sql(column: Any) -> ColumnElement[Any]:
 def next_stage(stage: str) -> LeadStage | None:
     i = STAGE_ORDER.index(LeadStage(stage))
     return STAGE_ORDER[i + 1] if i + 1 < len(STAGE_ORDER) else None
+
+
+def advance_stage(
+    session: Session, actor: AppUser, lead: Lead, stage: LeadStage, cause: str
+) -> bool:
+    """Move an open lead forward to ``stage`` because of ``cause`` (a contact, a proposal),
+    never back, and never once a contract decides its stage. The lead must be locked.
+    Says whether it moved."""
+    if lead.closed_status is not None or STAGE_ORDER.index(
+        LeadStage(lead.stage)
+    ) >= STAGE_ORDER.index(stage):
+        return False
+    before = STAGE_LABEL[LeadStage(lead.stage)]
+    lead.stage = stage.value
+    lead.stage_changed_at = datetime.now(UTC)
+    lead.updated_by = actor.id
+    log_activity(
+        session,
+        actor,
+        action="stage_changed",
+        entity_type="leads",
+        entity_id=lead.id,
+        property_id=lead.property_id,
+        message=f"Lead {lead.reference} moved from {before} to {STAGE_LABEL[stage]} "
+        f"automatically: {cause}.",
+    )
+    return True
 
 
 def task_state(task_done: bool, due: date, today: date) -> str:
@@ -225,10 +260,31 @@ class CrmService:
                 .group_by(LeadTask.lead_id)
             )
         }
+        follow_ups = dict(
+            self.session.execute(
+                select(LeadTask.lead_id, func.min(LeadTask.due_date))
+                .where(LeadTask.lead_id.in_(ids), LeadTask.done.is_(False))
+                .group_by(LeadTask.lead_id)
+            ).all()
+        )
+        last_contact = {
+            lead_id: (at, outcome)
+            for lead_id, at, outcome in self.session.execute(
+                select(LeadContact.lead_id, LeadContact.contacted_at, LeadContact.outcome)
+                .where(LeadContact.lead_id.in_(ids))
+                .distinct(LeadContact.lead_id)
+                .order_by(
+                    LeadContact.lead_id,
+                    LeadContact.contacted_at.desc(),
+                    LeadContact.created_at.desc(),
+                )
+            )
+        }
         out = []
         for lead in leads:
             owner = owners.get(lead.owner_id) if lead.owner_id else None
             open_, overdue = counts.get(lead.id, (0, 0))
+            contact_at, contact_outcome = last_contact.get(lead.id, (None, None))
             out.append(
                 LeadRead(
                     id=lead.id,
@@ -262,6 +318,14 @@ class CrmService:
                     tenant_linked_at=lead.tenant_linked_at,
                     is_prospect=lead.id in prospects,
                     pipeline_stage=stages[lead.id],
+                    closed_status=lead.closed_status,
+                    decline_reason=lead.decline_reason,
+                    closed_note=lead.closed_note,
+                    hold_until=lead.hold_until,
+                    closed_at=lead.closed_at,
+                    last_contact_at=contact_at,
+                    last_contact_outcome=contact_outcome,
+                    next_follow_up=follow_ups.get(lead.id),
                     created_at=lead.created_at,
                     updated_at=lead.updated_at,
                 )
@@ -282,7 +346,9 @@ class CrmService:
         created_to: date | None = None,
         prospect: bool | None = None,
         tenant_id: uuid.UUID | None = None,
+        closed: str | None = None,
     ) -> tuple[list[LeadRead], int]:
+        """``closed``: OPEN, DECLINED or ON_HOLD; all leads when not given."""
         if created_from and created_to and created_to < created_from:
             raise BadRequestError("created_to cannot be before created_from.")
         statement = select(Lead)
@@ -295,6 +361,10 @@ class CrmService:
         ):
             if value is not None:
                 statement = statement.where(column == value)
+        if closed == "OPEN":
+            statement = statement.where(Lead.closed_status.is_(None))
+        elif closed is not None:
+            statement = statement.where(Lead.closed_status == closed)
         if prospect is not None:
             clause = is_prospect_clause(Lead.id)
             statement = statement.where(clause if prospect else ~clause)
@@ -392,15 +462,20 @@ class CrmService:
         return self.get(lead.id)
 
     def change_stage(self, lead_id: uuid.UUID, stage: LeadStage) -> LeadRead:
+        """Any sales stage, forward or back, while the lead is open and no contract decides
+        its stage (owner request of 3 Dec 2026)."""
+        from app.services.lead_progress import LABEL, pipeline_stages
+
         lead = self._lead(lead_id, lock=True)
-        allowed = next_stage(lead.stage)
+        if lead.closed_status is not None:
+            state = "declined" if lead.closed_status == "DECLINED" else "on hold"
+            raise ConflictError(f"Lead {lead.reference} is {state}. Reopen it first.")
         if stage == lead.stage:
             raise ConflictError(f"The lead is already at {STAGE_LABEL[stage]}.")
-        if stage != allowed:
-            current = STAGE_LABEL[LeadStage(lead.stage)]
+        now = pipeline_stages(self.session, [lead])[lead.id]
+        if now != lead.stage:
             raise ConflictError(
-                f"A lead at {current} can only move forward to "
-                f"{STAGE_LABEL[allowed] if allowed else 'the contract stages (later phases)'}."
+                f"Lead {lead.reference} is at {LABEL[now]}: its stage now follows its contract."
             )
         before = STAGE_LABEL[LeadStage(lead.stage)]
         lead.stage = stage

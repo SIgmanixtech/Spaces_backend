@@ -153,8 +153,16 @@ def test_a_long_term_request_becomes_a_lead_and_holds_nothing(
     assert again.status_code == 409 and "already asked" in again.text
     listed = priya.get(f"{CUSTOMER}/rental-requests").json()
     assert [(r["reference"], r["months"], r["stage_label"]) for r in listed] == [
-        (lead.reference, 3, "Lead Created")
+        (lead.reference, 3, "Received")
     ]
+    # The team's sales stages are shown to the customer in plain words (3 Dec 2026).
+    crm = f"{V1}/admin/crm/leads/{lead.id}"
+    api.post(f"{crm}/stage", json={"stage": "NEGOTIATING"})
+    assert priya.get(f"{CUSTOMER}/rental-requests").json()[0]["stage_label"] == "In discussion"
+    # Declined: shown as closed, and the customer may ask for the space again.
+    api.post(f"{crm}/decline", json={"reason": "TOO_EXPENSIVE"})
+    assert priya.get(f"{CUSTOMER}/rental-requests").json()[0]["stage_label"] == "Closed"
+    assert priya.post(f"{CUSTOMER}/rental-requests", json=body).status_code == 201
 
 
 def test_long_term_requests_follow_the_matrix(hub: dict, priya: TestClient) -> None:

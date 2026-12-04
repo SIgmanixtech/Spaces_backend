@@ -62,6 +62,9 @@ from app.repositories.base import paginate_rows
 from app.schemas.common import ListQuery
 from app.schemas.contract import (
     ContractAvailability,
+    ContractCard,
+    ContractPipeline,
+    ContractPipelineColumn,
     ContractRead,
     ContractScope,
     ContractScopeSpace,
@@ -235,6 +238,69 @@ class ContractService:
         rows, total = paginate_rows(self.session, statement, query)
         return self.to_read([row[0] for row in rows]), total
 
+    def board(
+        self, *, property_id: uuid.UUID | None = None, category: str | None = None
+    ) -> ContractPipeline:
+        """Every contract by stage, for the pipeline board (owner request of 3 Dec 2026).
+        Read only: the board moves nothing; each step is still taken on the contract."""
+        statement = select(TenantOccupancy)
+        if property_id is not None:
+            statement = statement.where(TenantOccupancy.property_id == property_id)
+        if category is not None:
+            statement = statement.where(TenantOccupancy.category == category)
+        contracts = list(
+            self.session.scalars(
+                statement.order_by(TenantOccupancy.updated_at.desc(), TenantOccupancy.id)
+            )
+        )
+        by_id = {c.id: c for c in contracts}
+        groups: dict[uuid.UUID, int] = {}
+        for c in contracts:
+            if c.group_id is not None:
+                groups[c.group_id] = groups.get(c.group_id, 0) + 1
+        reads = self.to_read(contracts)
+        cards: dict[str, list[ContractCard]] = {key: [] for key, _, _ in BOARD_COLUMNS}
+        for read in reads:
+            if read.group_reference is not None and read.reference != read.group_reference:
+                continue  # one card for the whole group, on its first seat
+            key = board_column(read.status, read.stage, read.agreement_status)
+            missing = self._missing(by_id[read.id]) if read.status == ContractStatus.PENDING else []
+            cards[key].append(
+                ContractCard(
+                    id=read.id,
+                    reference=read.reference,
+                    tenant_id=read.tenant_id,
+                    tenant_name=read.tenant_name,
+                    property_id=read.property_id,
+                    property_name=read.property_name,
+                    space_name=", ".join(read.group_spaces)
+                    if read.group_spaces
+                    else read.space_name,
+                    seats=groups.get(read.group_id, 1) if read.group_id else 1,
+                    category=read.category,
+                    monthly_rent=read.monthly_rent,
+                    currency=read.currency,
+                    start_date=read.start_date,
+                    end_date=read.end_date,
+                    stage=read.stage,
+                    agreement_status=read.agreement_status,
+                    next_step=next_step(key, read.agreement_status, missing, read.end_date),
+                )
+            )
+        return ContractPipeline(
+            expiring_days=EXPIRING_DAYS,
+            columns=[
+                ContractPipelineColumn(
+                    key=key,
+                    label=label,
+                    ended=ended,
+                    total=len(cards[key]),
+                    cards=cards[key][:BOARD_CARDS],
+                )
+                for key, label, ended in BOARD_COLUMNS
+            ],
+        )
+
     def get(self, contract_id: uuid.UUID) -> ContractRead:
         return self.to_read([self._get(contract_id)])[0]
 
@@ -358,6 +424,11 @@ class ContractService:
         lead = self.session.get(Lead, proposal.lead_id)
         # Owner decision 2 Nov 2026 (lead -> contract, question 3): a contract is made only
         # once the lead has reached Space Selected. Proposals themselves may come earlier.
+        if lead is not None and lead.closed_status is not None:
+            raise ConflictError(
+                f"Lead {lead.reference} is declined or on hold. Reopen it first; then the "
+                "contract can be created."
+            )
         if lead is not None and lead.stage != LeadStage.SPACE_SELECTED:
             raise ConflictError(
                 f"Lead {lead.reference} has not reached Space Selected yet. Move the lead to "
@@ -1400,3 +1471,55 @@ def _one_month_after(day: date) -> date:
 
     year, month = (day.year + 1, 1) if day.month == 12 else (day.year, day.month + 1)
     return date(year, month, min(day.day, calendar.monthrange(year, month)[1]))
+
+
+# --- the pipeline board (owner request of 3 Dec 2026) --------------------------------------
+
+BOARD_CARDS = 50
+BOARD_COLUMNS = [
+    ("DRAFT", "Draft", False),
+    ("AGREEMENT_READY", "Agreement Ready", False),
+    ("SENT_FOR_SIGNATURE", "Sent for Signing", False),
+    ("SIGNED", "Signed", False),
+    ("ACTIVE", "Active", False),
+    ("EXPIRING", "Expiring", False),
+    ("EXPIRED", "Expired", True),
+    ("RENEWED", "Renewed", True),
+    ("TERMINATED", "Terminated", True),
+    ("CANCELLED", "Cancelled", True),
+]
+
+
+def board_column(status: str, stage: str, agreement: str | None) -> str:
+    """The board column of a contract, from its status, stage and agreement."""
+    if status == ContractStatus.PENDING:
+        return {
+            DocumentStatus.GENERATED: "AGREEMENT_READY",
+            DocumentStatus.APPROVED: "AGREEMENT_READY",
+            DocumentStatus.SENT_FOR_SIGNATURE: "SENT_FOR_SIGNATURE",
+            DocumentStatus.SIGNED: "SIGNED",
+        }.get(agreement, "DRAFT")  # type: ignore[call-overload]
+    if stage == "SUPERSEDED":
+        return "RENEWED"
+    return stage if stage in {"ACTIVE", "EXPIRING", "EXPIRED", "TERMINATED"} else "CANCELLED"
+
+
+def next_step(key: str, agreement: str | None, missing: list[str], end: date | None) -> str | None:
+    """What is needed next, in words, for a card."""
+    if missing:
+        return "Add " + ", ".join(missing) + " before approval"
+    if key == "DRAFT":
+        return "Make the agreement"
+    if key == "AGREEMENT_READY":
+        if agreement == DocumentStatus.GENERATED:
+            return "Approve the agreement"
+        return "Send it for signing, or upload the signed copy"
+    if key == "SENT_FOR_SIGNATURE":
+        return "Upload the signed copy"
+    if key == "SIGNED":
+        return "Approve the contract"
+    if key in {"ACTIVE", "EXPIRING"} and agreement != DocumentStatus.SIGNED:
+        return "Upload the signed copy"
+    if key == "EXPIRING" and end is not None:
+        return f"Renew it, or let it end on {end:%d %b %Y}"
+    return None

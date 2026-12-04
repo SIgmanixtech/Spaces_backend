@@ -7,7 +7,17 @@ from typing import ClassVar, Literal, Self
 
 from pydantic import EmailStr, Field, model_validator
 
-from app.models.enums import BillingPeriod, LeadSource, LeadStage, ProposalStatus, SpaceType
+from app.models.enums import (
+    BillingPeriod,
+    ContactChannel,
+    ContactOutcome,
+    DeclineReason,
+    LeadClosure,
+    LeadSource,
+    LeadStage,
+    ProposalStatus,
+    SpaceType,
+)
 from app.schemas.common import InputSchema, ReadSchema, UpdateSchema
 from app.schemas.tenant import TenantCreate
 
@@ -95,7 +105,9 @@ class LeadRead(ReadSchema):
     owner_id: uuid.UUID | None
     owner_name: str | None
     owner_email: str | None
-    next_stage: LeadStage | None = Field(description="The only stage it can move to now.")
+    next_stage: LeadStage | None = Field(
+        description="The next stage in order; an admin may move a lead to any stage."
+    )
     open_tasks: int
     overdue_tasks: int
     tenant_id: uuid.UUID | None = Field(
@@ -105,7 +117,11 @@ class LeadRead(ReadSchema):
     tenant_linked_at: datetime | None = None
     pipeline_stage: Literal[
         "LEAD_CREATED",
-        "LEAD_REVIEWED",
+        "CONTACTED",
+        "INTERESTED",
+        "SITE_VISIT",
+        "PROPOSAL_SENT",
+        "NEGOTIATING",
         "SPACE_SELECTED",
         "CONTRACT_PREPARED",
         "CONTRACT_COMPLETED",
@@ -120,12 +136,80 @@ class LeadRead(ReadSchema):
         description="True when the lead has at least one proposal that is not withdrawn. "
         "Derived; not a stage.",
     )
+    closed_status: LeadClosure | None = Field(
+        default=None, description="DECLINED or ON_HOLD; none while the lead is open."
+    )
+    decline_reason: DeclineReason | None = None
+    closed_note: str | None = None
+    hold_until: date | None = Field(default=None, description="On hold: when to check back.")
+    closed_at: datetime | None = None
+    last_contact_at: datetime | None = None
+    last_contact_outcome: ContactOutcome | None = None
+    next_follow_up: date | None = Field(
+        default=None, description="The earliest open follow-up's due date."
+    )
     created_at: datetime
     updated_at: datetime
 
 
 class StageChange(InputSchema):
     stage: LeadStage
+
+
+class ContactCreate(InputSchema):
+    channel: ContactChannel
+    outcome: ContactOutcome
+    contacted_at: datetime | None = Field(
+        default=None, description="When it happened; now when not given. Never in the future."
+    )
+    summary: str | None = Field(
+        default=None,
+        max_length=5000,
+        description="What the lead said. Needed unless there was no answer.",
+    )
+    next_follow_up: date | None = Field(
+        default=None,
+        description="Adds a follow-up due that day, owned by the lead's owner. Today or later.",
+    )
+
+
+class ContactRead(ReadSchema):
+    id: uuid.UUID
+    lead_id: uuid.UUID
+    channel: ContactChannel
+    outcome: ContactOutcome
+    contacted_at: datetime
+    summary: str | None
+    follow_up_task_id: uuid.UUID | None
+    follow_up_due: date | None
+    author_email: str | None
+    created_at: datetime
+
+
+class DeclineLead(InputSchema):
+    reason: DeclineReason
+    note: str | None = Field(default=None, max_length=2000, description="Needed for OTHER.")
+
+
+class HoldLead(InputSchema):
+    until: date = Field(description="When to check back: after today.")
+    note: str | None = Field(default=None, max_length=2000)
+
+
+class ReopenLead(InputSchema):
+    note: str | None = Field(default=None, max_length=2000)
+
+
+class PipelineColumn(ReadSchema):
+    key: str
+    label: str
+    total: int
+    cards: list[LeadRead] = Field(description="At most 50, the most recently moved first.")
+
+
+class LeadPipeline(ReadSchema):
+    columns: list[PipelineColumn] = Field(description="Open leads, by stage, in order.")
+    closed: list[PipelineColumn] = Field(description="Declined, and on hold.")
 
 
 class InterestCreate(InputSchema):

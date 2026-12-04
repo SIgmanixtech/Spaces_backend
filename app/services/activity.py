@@ -125,6 +125,10 @@ ACTION_LABELS = {
     "synced": "Synced",
     "opened": "Opened",
     "task_deleted": "Follow-up deleted",
+    "contact_logged": "Contact logged",
+    "declined": "Declined",
+    "put_on_hold": "Put on hold",
+    "reopened": "Reopened",
 }
 # The record each kind of entry points at, to see whether it still exists.
 MODELS: dict[str, type[Base]] = {

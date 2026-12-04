@@ -51,7 +51,7 @@ def test_stages_after_space_selected_follow_the_records(
     )
     tenant = api.post(f"{ADMIN}/tenants", json={"name": "Acme Ltd", "email": "a@acme.example"})
     api.post(f"{CRM}/leads/{made['id']}/tenant", json={"tenant_id": tenant.json()["id"]})
-    for stage in ("LEAD_REVIEWED", "SPACE_SELECTED"):
+    for stage in ("NEGOTIATING", "SPACE_SELECTED"):
         api.post(f"{CRM}/leads/{made['id']}/stage", json={"stage": stage})
     assert stage_of(api, made["id"]) == "SPACE_SELECTED"
     assert auto_entries(api, made["id"]) == []
@@ -119,7 +119,7 @@ def test_cancelling_the_contract_moves_the_lead_back_and_says_so(
     )
     tenant = api.post(f"{ADMIN}/tenants", json={"name": "Beta LLP"}).json()
     api.post(f"{CRM}/leads/{made['id']}/tenant", json={"tenant_id": tenant["id"]})
-    for stage in ("LEAD_REVIEWED", "SPACE_SELECTED"):
+    for stage in ("NEGOTIATING", "SPACE_SELECTED"):
         api.post(f"{CRM}/leads/{made['id']}/stage", json={"stage": stage})
     contract = api.post(f"{ADMIN}/contracts/from-proposal/{proposal['id']}").json()
     assert stage_of(api, made["id"]) == "CONTRACT_PREPARED"

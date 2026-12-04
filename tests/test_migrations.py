@@ -391,6 +391,70 @@ def open_tables(connection: Connection) -> list[str]:
     )
 
 
+def test_0035_moves_reviewed_leads_to_new_and_refuses_to_lose_the_pipeline(
+    migrations: Config,
+) -> None:
+    command.downgrade(migrations, "0034")
+    dispose_engine()
+    with get_engine().begin() as connection:
+        rows = connection.execute(
+            text(
+                "INSERT INTO leads (source, company_name, stage) VALUES"
+                " ('MANUAL', 'Acme', 'LEAD_REVIEWED'), ('MANUAL', 'Beta', 'SPACE_SELECTED')"
+                " RETURNING id, reference"
+            )
+        ).all()
+    command.upgrade(migrations, "0035")
+    dispose_engine()
+    with get_engine().begin() as connection:
+        stages = dict(
+            connection.execute(text("SELECT company_name, stage FROM leads")).tuples().all()
+        )
+        assert stages == {"Acme": "LEAD_CREATED", "Beta": "SPACE_SELECTED"}
+        notes = connection.execute(
+            text("SELECT entity_id, message FROM activity_log WHERE action = 'stage_changed'")
+        ).all()
+        assert [n.entity_id for n in notes] == [rows[0].id]
+        assert notes[0].message.startswith(f"Lead {rows[0].reference}: Stages changed")
+        # The old stage is gone; a declined lead needs its reason; a contact what was said.
+        for bad in (
+            "UPDATE leads SET stage = 'LEAD_REVIEWED'",
+            "UPDATE leads SET closed_status = 'DECLINED', closed_at = now()",
+            "UPDATE leads SET closed_status = 'DECLINED', closed_at = now(),"
+            " decline_reason = 'OTHER'",
+            "UPDATE leads SET closed_status = 'ON_HOLD', closed_at = now()",
+        ):
+            with pytest.raises(DBAPIError), connection.begin_nested():
+                connection.execute(text(bad))
+        with pytest.raises(DBAPIError), connection.begin_nested():
+            connection.execute(
+                text(
+                    "INSERT INTO lead_contacts (id, lead_id, channel, outcome, contacted_at)"
+                    " VALUES (gen_random_uuid(), :l, 'CALL', 'REACHED', now())"
+                ),
+                {"l": rows[0].id},
+            )
+        connection.execute(
+            text(
+                "INSERT INTO lead_contacts (id, lead_id, channel, outcome, contacted_at)"
+                " VALUES (gen_random_uuid(), :l, 'CALL', 'NO_ANSWER', now())"
+            ),
+            {"l": rows[0].id},
+        )
+    with pytest.raises(RuntimeError, match="1 logged contacts"):
+        command.downgrade(migrations, "0034")
+    dispose_engine()
+    with get_engine().begin() as connection:
+        connection.execute(text("DELETE FROM lead_contacts"))
+        connection.execute(text("DELETE FROM activity_log"))
+        connection.execute(text("DELETE FROM leads"))
+    command.downgrade(migrations, "0034")
+    dispose_engine()
+    assert current_revision() == "0034"
+    command.upgrade(migrations, "head")
+    dispose_engine()
+
+
 def test_every_table_is_closed_to_the_data_api(migrations: Config) -> None:
     """When this fails for a new table, its migration has to add
     ALTER TABLE ... ENABLE ROW LEVEL SECURITY. Never add a policy just to pass it."""

@@ -351,3 +351,37 @@ class ContractAvailability(ReadSchema):
     available: bool
     message: str
     conflicts: list[ConflictDetail]
+
+
+class ContractCard(ReadSchema):
+    """One contract on the pipeline board; a several-seat contract is one card."""
+
+    id: uuid.UUID
+    reference: str
+    tenant_id: uuid.UUID
+    tenant_name: str
+    property_id: uuid.UUID
+    property_name: str
+    space_name: str | None = Field(description="Its space, or every seat of a group.")
+    seats: int
+    category: str | None
+    monthly_rent: Decimal | None
+    currency: str
+    start_date: date
+    end_date: date | None
+    stage: str
+    agreement_status: str | None
+    next_step: str | None = Field(description="What is needed next, if anything.")
+
+
+class ContractPipelineColumn(ReadSchema):
+    key: str
+    label: str
+    ended: bool = Field(description="True for the columns of contracts that have ended.")
+    total: int
+    cards: list[ContractCard] = Field(description="At most 50.")
+
+
+class ContractPipeline(ReadSchema):
+    expiring_days: int = Field(description="An active contract ending within this many days.")
+    columns: list[ContractPipelineColumn]

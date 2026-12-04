@@ -37,14 +37,21 @@ def test_company_keys_drop_case_punctuation_and_extra_spaces_only() -> None:
     assert company_key("...") is None and company_key(None) is None
 
 
-def test_stages_move_forward_one_step_and_stop_at_space_selected() -> None:
-    assert next_stage(LeadStage.LEAD_CREATED) == LeadStage.LEAD_REVIEWED
-    assert next_stage(LeadStage.LEAD_REVIEWED) == LeadStage.SPACE_SELECTED
-    assert next_stage(LeadStage.SPACE_SELECTED) is None  # later stages come from contracts
+def test_the_sales_stages_are_in_order_and_stop_at_space_selected() -> None:
+    order = [next_stage(s) for s in LeadStage]
+    assert order == [
+        LeadStage.CONTACTED,
+        LeadStage.INTERESTED,
+        LeadStage.SITE_VISIT,
+        LeadStage.PROPOSAL_SENT,
+        LeadStage.NEGOTIATING,
+        LeadStage.SPACE_SELECTED,
+        None,  # later stages come from contracts
+    ]
     with pytest.raises(ValidationError):
         StageChange(stage="CONTRACT_PREPARED")  # not a stage an admin can set
     with pytest.raises(ValidationError):
-        StageChange(stage="LOST")  # Lost/Disqualified is not decided (C1)
+        StageChange(stage="LOST")  # declined is a closure with a reason, not a stage
 
 
 def test_task_states_from_due_date_and_today() -> None:

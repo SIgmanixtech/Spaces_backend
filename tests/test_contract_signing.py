@@ -511,7 +511,7 @@ def test_contract_from_an_accepted_proposal(
     # Accepted, but the lead is still at Lead Created: refused (owner decision L-3).
     early = api.post(url)
     assert early.status_code == 409 and "Space Selected" in early.json()["detail"]
-    for stage in ("LEAD_REVIEWED", "SPACE_SELECTED"):
+    for stage in ("NEGOTIATING", "SPACE_SELECTED"):
         moved = api.post(f"{CRM}/leads/{made_lead['id']}/stage", json={"stage": stage})
         assert moved.status_code == 200, moved.text
     no_tenant = api.post(url)

@@ -60,7 +60,7 @@ def test_a_lead_is_created_with_a_reference_source_and_first_stage(
     assert (made["source"], made["stage"], made["next_stage"]) == (
         "META_ADS",
         "LEAD_CREATED",
-        "LEAD_REVIEWED",
+        "CONTACTED",
     )
     assert (made["property_name"], made["owner_email"]) == ("Sigma Hub", admin_user.email)
     second = lead(api, company_name="Beta LLP")
@@ -96,19 +96,24 @@ def test_lead_validation(api: TestClient, hub: dict, db_session: Session) -> Non
     assert response.status_code == 400
 
 
-def test_stages_move_forward_one_at_a_time(api: TestClient) -> None:
+def test_an_open_lead_moves_to_any_sales_stage(api: TestClient) -> None:
+    """Owner request of 3 Dec 2026: forward or back, any sales stage, while open."""
     made = lead(api)
     url = f"{CRM}/leads/{made['id']}/stage"
-    skipped = api.post(url, json={"stage": "SPACE_SELECTED"})
-    assert skipped.status_code == 409 and "Lead Reviewed" in skipped.text
     assert api.post(url, json={"stage": "LEAD_CREATED"}).status_code == 409  # already there
-    reviewed = api.post(url, json={"stage": "LEAD_REVIEWED"})
-    assert reviewed.status_code == 200 and reviewed.json()["next_stage"] == "SPACE_SELECTED"
-    assert api.post(url, json={"stage": "LEAD_CREATED"}).status_code == 409  # never backwards
+    jumped = api.post(url, json={"stage": "SITE_VISIT"})
+    assert jumped.status_code == 200 and jumped.json()["next_stage"] == "PROPOSAL_SENT"
+    back = api.post(url, json={"stage": "CONTACTED"}).json()
+    assert back["stage"] == "CONTACTED"
     done = api.post(url, json={"stage": "SPACE_SELECTED"}).json()
     assert (done["stage"], done["next_stage"]) == ("SPACE_SELECTED", None)
     for later in ("CONTRACT_PREPARED", "CONTRACT_COMPLETED", "TENANT_ACTIVATED", "LOST"):
         assert api.post(url, json={"stage": later}).status_code == 422
+    assert api.post(url, json={"stage": "LEAD_REVIEWED"}).status_code == 422  # gone
+    # A declined lead keeps its stage until it is reopened.
+    api.post(f"{CRM}/leads/{made['id']}/decline", json={"reason": "LOCATION"})
+    closed = api.post(url, json={"stage": "NEGOTIATING"})
+    assert closed.status_code == 409 and "Reopen" in closed.json()["detail"]
 
 
 def test_duplicates_are_warned_about_across_leads_and_tenants_never_merged(
@@ -231,7 +236,7 @@ def test_list_pagination_search_and_filters(
     assert (
         api.get(f"{CRM}/leads", params={"property_id": hub["property"]["id"]}).json()["total"] == 1
     )
-    assert api.get(f"{CRM}/leads", params={"stage": "LEAD_REVIEWED"}).json()["total"] == 0
+    assert api.get(f"{CRM}/leads", params={"stage": "CONTACTED"}).json()["total"] == 0
     today = business_today().isoformat()
     assert (
         api.get(f"{CRM}/leads", params={"created_from": today, "created_to": today}).json()["total"]
@@ -252,7 +257,7 @@ def test_every_step_is_in_the_activity_history(
     made = lead(api, property_id=hub["property"]["id"])
     base = f"{CRM}/leads/{made['id']}"
     api.patch(base, json={"contact_name": "Priya"})
-    api.post(f"{base}/stage", json={"stage": "LEAD_REVIEWED"})
+    api.post(f"{base}/stage", json={"stage": "INTERESTED"})
     api.post(f"{base}/notes", json={"body": "Hello"})
     task = api.post(
         f"{base}/tasks", json={"title": "Call", "due_date": business_today().isoformat()}

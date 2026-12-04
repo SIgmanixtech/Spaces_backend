@@ -8,7 +8,7 @@ inventory or sends messages.
 import json
 import uuid
 from datetime import date
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Form, Query, Response, UploadFile
 
@@ -18,11 +18,16 @@ from app.core.errors import BadRequestError
 from app.models.enums import LeadImportFileType, LeadSource, LeadStage
 from app.schemas.common import Page
 from app.schemas.crm import (
+    ContactCreate,
+    ContactRead,
+    DeclineLead,
     DuplicateCheck,
     DuplicateMatch,
+    HoldLead,
     InterestCreate,
     InterestRead,
     LeadCreate,
+    LeadPipeline,
     LeadRead,
     LeadUpdate,
     NoteCreate,
@@ -33,6 +38,7 @@ from app.schemas.crm import (
     ProposalCreate,
     ProposalRead,
     ProposalUpdate,
+    ReopenLead,
     StageChange,
     TaskCreate,
     TaskRead,
@@ -45,11 +51,13 @@ from app.schemas.lead_import import ImportBatchRead, ImportBatchSummary, ImportP
 from app.services.crm import CrmService
 from app.services.lead_import_files import MAX_FILE_BYTES, template
 from app.services.lead_imports import LeadImportService
+from app.services.lead_pipeline import LeadPipelineService
 from app.services.proposals import ProposalService
 
 router = APIRouter(prefix="/crm", tags=["CRM"], responses=PROTECTED)
 BAD = {400: _error("The request breaks a CRM rule (owner, property, space or values).")}
-STAGE = {409: _error("Stages move forward one at a time; later stages come from contracts.")}
+STAGE = {409: _error("The lead is declined or on hold, or its contract decides its stage.")}
+CLOSE = {409: _error("Already closed (or already open), or the lead has a contract.")}
 STEP = {409: _error("Not possible in the proposal's current status.")}
 LINK = {
     409: _error(
@@ -72,11 +80,12 @@ def list_leads(
     created_to: date | None = None,
     prospect: bool | None = None,
     tenant_id: uuid.UUID | None = None,
+    closed: Literal["OPEN", "DECLINED", "ON_HOLD"] | None = None,
 ) -> Page[LeadRead]:
     """Newest first. `search` matches reference, company, contact name, email and phone.
     Dates are calendar days in the business time zone, both included. `prospect`: leads
     with (true) or without (false) a proposal that is not withdrawn. `tenant_id`: leads
-    linked to that tenant."""
+    linked to that tenant. `closed`: open, declined or on-hold leads only."""
     items, total = CrmService(session, admin).leads(
         query,
         stage=stage,
@@ -87,6 +96,7 @@ def list_leads(
         created_to=created_to,
         prospect=prospect,
         tenant_id=tenant_id,
+        closed=closed,
     )
     return Page(items=items, total=total, page=query.page, page_size=query.page_size)
 
@@ -95,7 +105,7 @@ def list_leads(
     "/leads", response_model=LeadRead, status_code=201, responses=BAD, summary="Create a lead"
 )
 def create_lead(admin: CurrentAdmin, session: DbSession, body: LeadCreate) -> LeadRead:
-    """Starts at Lead Created. Possible duplicates do not stop it: check them with
+    """Starts at New. Possible duplicates do not stop it: check them with
     /leads/check-duplicates before, or /leads/{id}/duplicates after."""
     return CrmService(session, admin).create(body.model_dump())
 
@@ -140,12 +150,90 @@ def update_lead(
     "/leads/{lead_id}/stage",
     response_model=LeadRead,
     responses={**NOT_FOUND, **STAGE},
-    summary="Move a lead to its next stage",
+    summary="Move a lead to a stage",
 )
 def change_stage(
     admin: CurrentAdmin, session: DbSession, lead_id: uuid.UUID, body: StageChange
 ) -> LeadRead:
+    """Any sales stage, forward or back, while the lead is open and no contract decides it."""
     return CrmService(session, admin).change_stage(lead_id, body.stage)
+
+
+@router.get("/pipeline", response_model=LeadPipeline, summary="Leads by stage, for the board")
+def lead_pipeline(
+    admin: CurrentAdmin,
+    session: DbSession,
+    property_id: uuid.UUID | None = None,
+    owner_id: uuid.UUID | None = None,
+    source: LeadSource | None = None,
+    search: Annotated[str | None, Query(max_length=200)] = None,
+) -> LeadPipeline:
+    """Open leads by stage (then Contract Prepared and Won, from contracts), and the
+    declined and on-hold leads. At most 50 cards a column, with each column's total."""
+    return LeadPipelineService(session, admin).board(
+        property_id=property_id, owner_id=owner_id, source=source, search=search
+    )
+
+
+@router.get(
+    "/leads/{lead_id}/contacts",
+    response_model=list[ContactRead],
+    responses=NOT_FOUND,
+    summary="Contacts logged with a lead, newest first",
+)
+def list_contacts(admin: CurrentAdmin, session: DbSession, lead_id: uuid.UUID) -> list[ContactRead]:
+    return LeadPipelineService(session, admin).contacts(lead_id)
+
+
+@router.post(
+    "/leads/{lead_id}/contacts",
+    response_model=ContactRead,
+    status_code=201,
+    responses={**NOT_FOUND, **BAD},
+    summary="Log a call, message, email, visit or meeting",
+)
+def log_contact(
+    admin: CurrentAdmin, session: DbSession, lead_id: uuid.UUID, body: ContactCreate
+) -> ContactRead:
+    """Kept as logged: never edited or deleted. A next follow-up date adds a follow-up for
+    the lead's owner. The first contact that reached a New lead moves it to Contacted."""
+    return LeadPipelineService(session, admin).log_contact(lead_id, body.model_dump())
+
+
+@router.post(
+    "/leads/{lead_id}/decline",
+    response_model=LeadRead,
+    responses={**NOT_FOUND, **BAD, **CLOSE},
+    summary="Mark a lead declined, with the reason",
+)
+def decline_lead(
+    admin: CurrentAdmin, session: DbSession, lead_id: uuid.UUID, body: DeclineLead
+) -> LeadRead:
+    return LeadPipelineService(session, admin).decline(lead_id, body.reason, body.note)
+
+
+@router.post(
+    "/leads/{lead_id}/hold",
+    response_model=LeadRead,
+    responses={**NOT_FOUND, **BAD, **CLOSE},
+    summary="Put a lead on hold until a date to check back",
+)
+def hold_lead(
+    admin: CurrentAdmin, session: DbSession, lead_id: uuid.UUID, body: HoldLead
+) -> LeadRead:
+    return LeadPipelineService(session, admin).hold(lead_id, body.until, body.note)
+
+
+@router.post(
+    "/leads/{lead_id}/reopen",
+    response_model=LeadRead,
+    responses={**NOT_FOUND, **CLOSE},
+    summary="Reopen a declined or on-hold lead",
+)
+def reopen_lead(
+    admin: CurrentAdmin, session: DbSession, lead_id: uuid.UUID, body: ReopenLead
+) -> LeadRead:
+    return LeadPipelineService(session, admin).reopen(lead_id, body.note)
 
 
 @router.get(

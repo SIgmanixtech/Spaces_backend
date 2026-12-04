@@ -283,6 +283,21 @@ class ProposalService:
         self._require(proposal, ProposalStatus.DRAFT, doing="marked as sent")
         proposal.status = ProposalStatus.SENT.value
         proposal.sent_at = datetime.now(UTC)
+        # The lead moves forward to Proposal Sent (owner request of 3 Dec 2026), never back.
+        from app.models.enums import LeadStage
+        from app.services.crm import advance_stage
+
+        lead = self.session.scalar(
+            select(Lead).where(Lead.id == proposal.lead_id).with_for_update()
+        )
+        if lead is not None:
+            advance_stage(
+                self.session,
+                self.actor,
+                lead,
+                LeadStage.PROPOSAL_SENT,
+                f"proposal {proposal.reference} sent",
+            )
         return self._close_step(proposal, "proposal_sent", "marked as sent")
 
     def accept(self, proposal_id: uuid.UUID, values: dict[str, Any]) -> ProposalRead:
