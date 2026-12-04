@@ -22,15 +22,22 @@ from app.models.user import AppUser
 from app.services.occupancy import business_today
 from app.services.payments import PaymentService
 from app.storage import LocalStorage
+from tests.sellers import seller_signed, storage  # noqa: F401  (fixtures; both storage overrides)
 from tests.test_billing import ADMIN, account_with_contract, draft
 from tests.test_client_access import agreement, contract_for
 from tests.test_client_api import hub, priya  # noqa: F401
 from tests.test_resources import V1
-from tests.test_tax_invoices import storage  # noqa: F401  (both storage overrides)
 
 CLIENT = f"{V1}/client"
 D = Decimal
 TODAY = business_today().isoformat()
+
+
+@pytest.fixture(autouse=True)
+def _signed(seller_signed: dict) -> None:
+    """Every invoice here is issued, and none is issued without the seller's signature."""
+
+
 PDF = b"%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n"
 
 

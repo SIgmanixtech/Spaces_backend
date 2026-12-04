@@ -7,6 +7,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.models import Tenant
+from tests.sellers import seller_signed  # noqa: F401  (a fixture)
 from tests.test_agreements import storage  # noqa: F401
 from tests.test_billing import ADMIN, draft, pay
 from tests.test_client_access import agreement, contract_for, new_tenant
@@ -17,7 +18,12 @@ CLIENT = f"{V1}/client"
 
 
 def test_customers_see_their_issued_invoices_payments_and_deposits(
-    api: TestClient, hub: dict, storage: object, priya: TestClient, db_session: Session
+    api: TestClient,
+    hub: dict,
+    storage: object,
+    priya: TestClient,
+    db_session: Session,
+    seller_signed: dict,
 ) -> None:
     mine = db_session.scalar(select(Tenant).where(Tenant.email == "priya@example.com"))
     contract = contract_for(api, {"id": str(mine.id)}, hub)  # 12,000 a month, Cabin 1

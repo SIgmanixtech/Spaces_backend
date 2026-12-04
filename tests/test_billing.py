@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 
 from app.models import TenantOccupancy
 from app.services.occupancy import business_today
+from tests.sellers import seller_signed  # noqa: F401  (a fixture)
 from tests.test_agreements import make_docx, sign_with_copy, storage, upload  # noqa: F401
 from tests.test_client_access import agreement, contract_for, new_tenant
 from tests.test_client_api import hub, priya  # noqa: F401
@@ -76,7 +77,7 @@ def test_only_admins_reach_billing(client: TestClient, priya: TestClient) -> Non
 
 
 def test_invoice_lifecycle_lines_suggestions_and_payments(
-    api: TestClient, hub: dict, storage: object
+    api: TestClient, hub: dict, storage: object, seller_signed: dict
 ) -> None:
     account, contract = account_with_contract(api, hub)
     expense = reviewed_expense(api, contract)
@@ -265,7 +266,7 @@ def test_invoice_validation(api: TestClient, hub: dict, storage: object) -> None
 
 
 def test_balances_deposits_and_spaces(
-    api: TestClient, hub: dict, storage: object, db_session: Session
+    api: TestClient, hub: dict, storage: object, db_session: Session, seller_signed: dict
 ) -> None:
     account, contract = account_with_contract(api, hub)
     # The agreement is signed, so the deposit changes only by an addendum (LC-3, Phase B2):

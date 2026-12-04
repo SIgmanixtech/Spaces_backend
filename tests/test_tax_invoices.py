@@ -5,22 +5,17 @@ and bank detail here is invented. Needs the migrated test database."""
 
 import io
 import threading
-from collections.abc import Iterator
 from datetime import date, timedelta
 from decimal import Decimal
-from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
-from PIL import Image
 from pypdf import PdfReader
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.api.v1.endpoints.files import get_storage, get_storage_factory
 from app.core.errors import BadRequestError, ConflictError
 from app.db.session import get_session_factory
-from app.main import app
 from app.models.company import CompanyProfile
 from app.models.invoice import Invoice, InvoiceLine, InvoiceSeries
 from app.models.tenant import Tenant, TenantOccupancy
@@ -41,6 +36,7 @@ from app.services.invoice_tax import (
 )
 from app.services.occupancy import business_today
 from app.storage import LocalStorage
+from tests.sellers import images, png, sign, storage  # noqa: F401  (storage is a fixture)
 from tests.test_automatic_invoices import BANK, contract, invoices, issue, pdf_text, run
 from tests.test_client_access import new_tenant
 from tests.test_client_api import hub, priya, ravi  # noqa: F401  (fixtures)
@@ -55,25 +51,14 @@ GST = {"gst_treatment": "ADDITIONAL", "gst_rate": "18"}
 YEAR = financial_year(business_today())
 
 
-def png(shade: int = 0) -> bytes:
-    out = io.BytesIO()
-    Image.new("RGB", (60, 20), (shade, shade, shade)).save(out, "PNG")
-    return out.getvalue()
-
-
-@pytest.fixture
-def storage(tmp_path: Path) -> Iterator[LocalStorage]:
-    local = LocalStorage(tmp_path, "http://testserver")
-    app.dependency_overrides[get_storage] = lambda: local
-    app.dependency_overrides[get_storage_factory] = lambda: lambda: local
-    yield local
-    app.dependency_overrides.pop(get_storage, None)
-    app.dependency_overrides.pop(get_storage_factory, None)
-
-
-def seller(api: TestClient, hub: dict, start: int | None = 65, **over: object) -> dict:
+def seller(
+    api: TestClient, hub: dict, start: int | None = 65, signed: bool = True, **over: object
+) -> dict:
+    """Signed unless asked: no invoice is issued without the seller's signature."""
     email = {"email": "seller@example.com"}
     made = profile_for(api, hub["property"]["id"], **{**BANK, **SAC, **email, **over})
+    if signed:
+        made = sign(api, made)
     if start is not None:
         number(api, made, start)
     return made
@@ -477,11 +462,6 @@ def test_invoices_issued_together_get_different_numbers_without_gaps(
 # --- what was issued stays --------------------
 
 
-def images(response) -> list[bytes]:  # noqa: ANN001
-    pages = PdfReader(io.BytesIO(response.content)).pages
-    return [image.image.convert("RGB").tobytes()[:3] for page in pages for image in page.images]
-
-
 def test_the_signature_and_details_stay_as_issued(
     api: TestClient,
     hub: dict,
@@ -490,7 +470,7 @@ def test_the_signature_and_details_stay_as_issued(
     ravi: TestClient,
     db_session: Session,
 ) -> None:
-    profile = seller(api, hub)
+    profile = seller(api, hub, signed=False)
     path = f"{ADMIN}/company-profiles/{profile['id']}"
     assert profile["has_signature"] is False
     assert api.get(f"{path}/signature").status_code == 404

@@ -6,7 +6,8 @@ is the company profile of the property the invoice is for; without one there is 
 Seller, buyer and property are kept on the invoice when it is issued, so a later edit never
 changes it. With GST it is a "TAX INVOICE" with CGST and SGST (invoice_tax.py); without, it
 is an "INVOICE" that says it is not one. Internal notes and payments are never printed. The
-signature is printed only once the invoice is issued.
+signature is the seller's uploaded image, printed only once the invoice is issued; no invoice
+is issued without it (3 Dec 2026), and a draft shows an empty space for it.
 """
 
 from __future__ import annotations

@@ -25,6 +25,7 @@ from app.models.invoice import Invoice
 from app.services.invoice_drafts import MonthlyDrafts, contract_month
 from app.services.invoice_pdf import _text
 from app.services.occupancy import business_today
+from tests.sellers import images, seller_signed, sign, signed_seller, storage  # noqa: F401
 from tests.test_client_access import new_tenant
 from tests.test_client_api import hub, priya, ravi  # noqa: F401
 from tests.test_contract_signing import profile_for
@@ -335,7 +336,9 @@ def test_quote_lines_and_tax_warnings(api: TestClient, hub: dict, db_session: Se
     assert float(draft["total"]) == 400.0 and "already include INR 61.02 tax" in draft["notes"]
 
 
-def test_cancelling_or_moving_a_booking(api: TestClient, hub: dict, db_session: Session) -> None:
+def test_cancelling_or_moving_a_booking(
+    api: TestClient, hub: dict, db_session: Session, seller_signed: dict
+) -> None:
     booking = book(api, hub, status="CONFIRMED")
     [first] = invoices(api)
     start = datetime.fromisoformat(booking["start_at"]) + timedelta(days=1)
@@ -373,8 +376,9 @@ def test_customers_download_only_their_own_issued_invoices(
     priya: TestClient,
     ravi: TestClient,
     db_session: Session,
+    storage: object,
 ) -> None:
-    profile = profile_for(api, hub["property"]["id"], **BANK)
+    profile = signed_seller(api, hub["property"]["id"], **BANK)
     mine = db_session.scalar(select(Tenant).where(Tenant.email == "priya@example.com"))
     mine.company_name = "Priya & Sons <Design>"
     db_session.commit()
@@ -438,8 +442,8 @@ def test_a_draft_cancelled_before_it_was_issued_is_never_shown(
     assert priya.get(f"{CLIENT}/invoices/{cancelled['id']}").status_code == 404
 
 
-def test_the_pdf_needs_the_billing_company(
-    api: TestClient, hub: dict, priya: TestClient, db_session: Session
+def test_the_pdf_and_issuing_need_the_billing_company_and_its_signature(
+    api: TestClient, hub: dict, priya: TestClient, db_session: Session, storage: object
 ) -> None:
     mine = db_session.scalar(select(Tenant).where(Tenant.email == "priya@example.com"))
     contract(api, str(mine.id), hub)
@@ -447,14 +451,21 @@ def test_the_pdf_needs_the_billing_company(
     [draft] = invoices(api)
     refused = api.get(f"{ADMIN}/invoices/{draft['id']}/pdf")
     assert refused.status_code == 409 and "company profile" in refused.json()["detail"]
-    issue(api, draft)
-    refused = priya.get(f"{CLIENT}/invoices/{draft['id']}/pdf")
-    assert refused.status_code == 409
-    assert "Contact the property team" in refused.json()["detail"]
-    # Linking the company afterwards is enough.
+    issuing = f"{ADMIN}/invoices/{draft['id']}/issue"
+    no_seller = api.post(issuing)
+    assert no_seller.status_code == 409 and "company profile" in no_seller.json()["detail"]
+    # A seller without an uploaded signature: still never issued unsigned.
     profile = profile_for(api, hub["property"]["id"])
-    text = pdf_text(priya.get(f"{CLIENT}/invoices/{draft['id']}/pdf"))
-    assert profile["legal_name"] in text
+    shown = api.get(f"{ADMIN}/invoices/{draft['id']}").json()["issue_problems"]
+    assert any("seller's signature" in p for p in shown), shown
+    unsigned = api.post(issuing)
+    assert unsigned.status_code == 409 and "seller's signature" in unsigned.json()["detail"]
+    assert api.get(f"{ADMIN}/invoices/{draft['id']}").json()["status"] == "DRAFT"
+    sign(api, profile, shade=30)
+    issue(api, draft)
+    response = priya.get(f"{CLIENT}/invoices/{draft['id']}/pdf")
+    assert profile["legal_name"] in pdf_text(response)
+    assert images(response) == [bytes([30, 30, 30])]  # the uploaded signature, nothing else
 
 
 def test_text_the_pdf_cannot_print_is_refused() -> None:

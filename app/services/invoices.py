@@ -88,6 +88,12 @@ from app.services.payments import (
 from app.services.reimbursements import tax_on
 from app.storage import ObjectStorage, StorageError
 
+NO_SELLER_TO_ISSUE = "Link a company profile to the property: it is the seller."
+NO_SIGNATURE = (
+    "Missing: the seller's signature (company profile). Upload it under Contracts > Company "
+    "Profiles; every invoice is signed with it."
+)
+
 CATEGORY_LABEL = {
     ChargeCategory.SPACE_FEE: "Space Fee",
     ChargeCategory.MAINTENANCE_FEE: "Maintenance Fee",
@@ -322,7 +328,8 @@ class InvoiceService:
         return read
 
     def _problems(self, invoice: Invoice) -> list[str]:
-        return issue_problems(
+        details = invoice_details(self.session, invoice)
+        out = issue_problems(
             self.session,
             invoice,
             set(
@@ -331,8 +338,16 @@ class InvoiceService:
                 )
             ),
             self.session.get(TenantOccupancy, invoice.contract_id) if invoice.contract_id else None,
-            invoice_details(self.session, invoice),
+            details,
         )
+        # Every issued invoice carries the seller's uploaded signature, and only that image
+        # (owner request of 3 Dec 2026): never issued unsigned, never with a typed stand-in.
+        if details is None:
+            if NO_SELLER_TO_ISSUE not in out:
+                out.append(NO_SELLER_TO_ISSUE)
+        elif seller_signature(self.session, invoice) is None:
+            out.append(NO_SIGNATURE)
+        return out
 
     def pdf(
         self, invoice_id: uuid.UUID, storage: Callable[[], ObjectStorage] | None = None
@@ -596,16 +611,18 @@ class InvoiceService:
         if problems:
             raise ConflictError("Before this invoice is issued: " + " ".join(problems))
         details = invoice_details(self.session, invoice)
-        if details is not None and has_gst(invoice.gst_treatment):
+        signature = seller_signature(self.session, invoice)
+        if details is None or signature is None:  # checked above; never issued unsigned
+            raise ConflictError(f"Before this invoice is issued: {NO_SIGNATURE}")
+        if has_gst(invoice.gst_treatment):
             gstin = details["seller"]["gstin"]
             number = take_number(self.session, gstin, financial_year(invoice.invoice_date))
             invoice.number_gstin, invoice.invoice_number = gstin, number
         invoice.status = InvoiceStatus.ISSUED.value
         invoice.issued_at = datetime.now(UTC)
         invoice.issued_by = self.actor.id
-        if details is not None:
-            invoice.issued_details = details
-            invoice.seller_signature_path = seller_signature(self.session, invoice)
+        invoice.issued_details = details
+        invoice.seller_signature_path = signature
         self._log(
             "invoices",
             "issued",

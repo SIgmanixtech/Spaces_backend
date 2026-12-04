@@ -25,13 +25,13 @@ from app.services.agreements import gst_text
 from app.services.contracts import agreed_gst, contract_stage
 from app.services.invoice_drafts import MonthlyDrafts, contract_month
 from app.services.occupancy import business_today
+from tests.sellers import seller_signed, signed_seller  # noqa: F401  (seller_signed is a fixture)
 from tests.test_agreements import SIGNED_PDF, storage  # noqa: F401
 from tests.test_automatic_invoices import contract as active_contract
 from tests.test_automatic_invoices import invoices, issue, run
 from tests.test_client_access import agreement, new_tenant
 from tests.test_client_api import hub, priya  # noqa: F401
 from tests.test_contract_lifecycle import ADMIN, BOTH, act, contract, tenant
-from tests.test_contract_signing import profile_for
 from tests.test_resources import V1, post
 
 GST = {"gst_treatment": "ADDITIONAL", "gst_rate": "18"}
@@ -361,9 +361,11 @@ def by_purpose(api: TestClient, **query: str) -> dict[str, dict]:
     return out
 
 
-def test_the_lease_and_maintenance_have_their_own_invoices(api: TestClient, hub: dict) -> None:
+def test_the_lease_and_maintenance_have_their_own_invoices(
+    api: TestClient, hub: dict, storage: object
+) -> None:
     codes = {"lease_sac_code": "997212", "maintenance_sac_code": "997212"}
-    profile = profile_for(api, hub["property"]["id"], **codes)
+    profile = signed_seller(api, hub["property"]["id"], **codes)
     api.put(
         f"{ADMIN}/company-profiles/{profile['id']}/next-invoice-number", json={"next_number": 1}
     )
@@ -560,7 +562,7 @@ def test_runs_at_the_same_time_make_one_of_each(api: TestClient, hub: dict) -> N
 
 
 def test_customers_see_what_each_issued_invoice_is_for(
-    api: TestClient, hub: dict, priya: TestClient, db_session: Session
+    api: TestClient, hub: dict, priya: TestClient, db_session: Session, seller_signed: dict
 ) -> None:
     mine = db_session.scalar(select(Tenant).where(Tenant.email == "priya@example.com"))
     active_contract(api, str(mine.id), hub, maintenance_charge="500")
