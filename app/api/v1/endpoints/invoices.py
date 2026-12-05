@@ -10,6 +10,8 @@ from fastapi import APIRouter, Response, UploadFile
 from app.api.dependencies import CurrentAdmin, DbSession, ListParams
 from app.api.responses import NOT_FOUND, PROTECTED, _error
 from app.api.v1.endpoints.files import Storage, StorageFactory
+from app.core.config import get_settings
+from app.core.errors import ConflictError
 from app.models.enums import InvoiceStatus, PaymentStatus
 from app.schemas.agreement import LinkRead
 from app.schemas.common import Page
@@ -19,6 +21,7 @@ from app.schemas.invoice import (
     BalanceRead,
     DepositRow,
     InvoiceCreate,
+    InvoiceEmailResult,
     InvoiceLines,
     InvoiceRead,
     InvoiceUpdate,
@@ -29,7 +32,9 @@ from app.schemas.invoice import (
     Reason,
     SpaceBookingRow,
 )
+from app.services.email import configured as email_configured
 from app.services.invoice_drafts import MonthlyDrafts
+from app.services.invoice_emails import email_invoice
 from app.services.invoices import InvoiceService
 from app.services.payments import LINK_SECONDS, PROOF_MAX_BYTES, PaymentService
 
@@ -155,8 +160,34 @@ def suggestions(
     responses={**NOT_FOUND, **STEP},
     summary="Issue a draft invoice",
 )
-def issue_invoice(admin: CurrentAdmin, session: DbSession, invoice_id: uuid.UUID) -> InvoiceRead:
-    return InvoiceService(session, admin).issue(invoice_id)
+def issue_invoice(
+    admin: CurrentAdmin, session: DbSession, storage: StorageFactory, invoice_id: uuid.UUID
+) -> InvoiceRead:
+    """With INVOICE_EMAILS_ENABLED, it is then emailed to the tenant with its PDF; a failed
+    email never undoes the issue (see emailed_to and email_problem)."""
+    issued = InvoiceService(session, admin).issue(invoice_id)
+    settings = get_settings()
+    if settings.invoice_emails_enabled and email_configured():
+        outcome = email_invoice(session, admin, invoice_id, storage)
+        issued.emailed_to, issued.email_problem = outcome.sent_to, outcome.problem
+    return issued
+
+
+@router.post(
+    "/invoices/{invoice_id}/email",
+    response_model=InvoiceEmailResult,
+    responses={**NOT_FOUND, **STEP},
+    summary="Email an issued invoice to its tenant (again)",
+)
+def email_invoice_again(
+    admin: CurrentAdmin, session: DbSession, storage: StorageFactory, invoice_id: uuid.UUID
+) -> InvoiceEmailResult:
+    """The PDF to the tenant's email address. Recorded in the invoice's history."""
+    if not email_configured():
+        raise ConflictError("Email is not set up on this server.")
+    InvoiceService(session, admin).get(invoice_id)  # 404 when it does not exist
+    outcome = email_invoice(session, admin, invoice_id, storage, again=True)
+    return InvoiceEmailResult(emailed_to=outcome.sent_to, problem=outcome.problem)
 
 
 @router.post(

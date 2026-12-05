@@ -125,6 +125,13 @@ class InvoiceRead(ReadSchema):
         default_factory=list,
         description="One draft only (not in lists): what stops it from being issued.",
     )
+    emailed_to: str | None = Field(
+        default=None,
+        description="Only in the reply to issuing: the tenant's address it was emailed to, masked.",
+    )
+    email_problem: str | None = Field(
+        default=None, description="Only in the reply to issuing: why it was not emailed."
+    )
     account_id: uuid.UUID
     tenant_name: str
     contract_id: uuid.UUID | None
@@ -298,3 +305,8 @@ class SpaceBookingRow(ReadSchema):
     starts: date
     ends: date | None
     status: str
+
+
+class InvoiceEmailResult(ReadSchema):
+    emailed_to: str | None = Field(description="The tenant's address, masked; none if not sent.")
+    problem: str | None = Field(description="Why it was not sent.")

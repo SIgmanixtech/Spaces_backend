@@ -129,6 +129,9 @@ ACTION_LABELS = {
     "declined": "Declined",
     "put_on_hold": "Put on hold",
     "reopened": "Reopened",
+    "emailed": "Emailed",
+    "email_failed": "Email not sent",
+    "email_skipped": "Not emailed",
 }
 # The record each kind of entry points at, to see whether it still exists.
 MODELS: dict[str, type[Base]] = {
