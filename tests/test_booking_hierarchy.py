@@ -259,3 +259,47 @@ def test_booking_the_whole_floor_books_everything_in_it_and_both_portions_book_t
         post(api, "bookings", booking_body(floor5[name], now - timedelta(minutes=1)))
     assert status("root") == "BOOKED"
     post(api, "bookings", booking_body(floor5["root"], now + timedelta(minutes=5)), 409)
+
+
+def test_a_whole_floor_can_be_contracted_once_its_portions_contracts_end(
+    api: TestClient, floor5: dict
+) -> None:
+    """Owner question of 4 Dec 2026 (staging's 4th floor): F4-A ended on the first day,
+    F4-B still active; a whole-floor contract from the next day."""
+    admin = f"{V1}/admin/contracts"
+    flag = api.patch(f"{V1}/spaces/{floor5['root']['id']}", json={"is_rentable": False})
+    assert flag.status_code == 200, flag.text  # as on staging: still contractable whole
+    day1 = date.today() - timedelta(days=30)
+    tenant = post(api, "tenants", {"name": "Floor Tenant"})
+
+    def contract(space: dict, start: date, code: int = 201) -> dict:
+        made = api.post(
+            admin,
+            json={
+                "tenant_id": tenant["id"],
+                "property_id": space["property_id"],
+                "space_id": space["id"],
+                "start_date": start.isoformat(),
+                "monthly_rent": "178500",
+                "activate": True,
+            },
+        )
+        assert made.status_code == code, made.text
+        return made.json()
+
+    def end(made: dict, day: date) -> None:
+        ended = api.post(
+            f"{admin}/{made['id']}/terminate",
+            json={"termination_date": day.isoformat(), "reason": "Moved to the whole floor"},
+        )
+        assert ended.status_code == 200, ended.text
+
+    end(contract(floor5["5A"], day1), day1)
+    wing_b = contract(floor5["5B"], day1)
+    refused = contract(floor5["root"], day1 + timedelta(days=1), 409)
+    assert "Portion 5B" in str(refused)
+    end(wing_b, day1)
+    whole = contract(floor5["root"], day1 + timedelta(days=1))
+    assert whole["status"] == "ACTIVE"
+    statuses = {n: api.get(f"{V1}/spaces/{floor5[n]['id']}").json()["status"] for n in ("5A", "5B")}
+    assert statuses == {"5A": "OCCUPIED", "5B": "OCCUPIED"}  # inside the contracted floor
