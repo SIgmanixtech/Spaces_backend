@@ -72,6 +72,19 @@ def email_invoice(
             property_id=None,
             message=f"Invoice {name}: {message}",
         )
+        if action != "emailed":
+            from app.models.enums import NotificationKind
+            from app.services.notifications import notify
+
+            notify(
+                session,
+                NotificationKind.INVOICE_EMAIL_FAILED,
+                title="Invoice not emailed",
+                message=f"Invoice {name} {message}"[:500],
+                link="/accounts/invoices",
+                key=f"invoice-email:{invoice.id}:{datetime.now(UTC).isoformat()}",
+                to=[actor.id],
+            )
         commit(session)
 
     address = (tenant.email or "").strip() if tenant else ""

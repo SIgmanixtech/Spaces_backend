@@ -35,6 +35,7 @@ from app.api.v1.endpoints import (
     invoices,
     layouts,
     meta_leads,
+    notifications,
     payment_holds,
     pricing,
     properties,
@@ -74,6 +75,7 @@ ADMIN_ROUTERS = (
     meta_leads.router,
     accounts.router,
     invoices.router,
+    notifications.router,
 )
 
 admin_api = APIRouter(prefix="/admin")

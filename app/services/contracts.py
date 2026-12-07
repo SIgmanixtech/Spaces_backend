@@ -757,6 +757,18 @@ class ContractService:
             member.hold_extension_requested_until = until
             member.hold_extension_reason = reason[:2000]
             self._log("hold_extension_requested", member, f"until {until}: {reason[:200]}")
+        from app.models.enums import NotificationKind
+        from app.services.notifications import notify
+
+        notify(
+            self.session,
+            NotificationKind.HOLD_EXTENSION,
+            title="More time asked",
+            message=f"The customer of contract {contract.reference} asks to hold the space "
+            f"until {until:%d %b %Y}. Hold it longer or decline.",
+            link="/contracts",
+            key=f"hold-extension:{contract.id}:{until}",
+        )
         commit(self.session)
 
     # --- renewal and ending soon (LC-2, LC-7) -----------------------------------------

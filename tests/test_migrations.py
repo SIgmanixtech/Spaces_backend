@@ -455,6 +455,26 @@ def test_0035_moves_reviewed_leads_to_new_and_refuses_to_lose_the_pipeline(
     dispose_engine()
 
 
+def test_0036_adds_the_closed_notifications_table_and_drops_it_cleanly(
+    migrations: Config,
+) -> None:
+    command.downgrade(migrations, "0035")
+    dispose_engine()
+    with get_engine().connect() as connection:
+        assert (
+            connection.execute(text("SELECT to_regclass('public.notifications')")).scalar() is None
+        )
+    command.upgrade(migrations, "0036")
+    dispose_engine()
+    with get_engine().connect() as connection:
+        closed = connection.execute(
+            text("SELECT relrowsecurity FROM pg_class WHERE oid = 'public.notifications'::regclass")
+        ).scalar()
+        assert closed is True
+    command.upgrade(migrations, "head")
+    dispose_engine()
+
+
 def test_every_table_is_closed_to_the_data_api(migrations: Config) -> None:
     """When this fails for a new table, its migration has to add
     ALTER TABLE ... ENABLE ROW LEVEL SECURITY. Never add a policy just to pass it."""

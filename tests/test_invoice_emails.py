@@ -132,6 +132,10 @@ def test_a_failed_email_keeps_the_invoice_issued_and_can_be_sent_again(
     assert again["emailed_to"] == "o***@acme.example"
     actions = [a for a, _ in history(db_session, lease["id"])]
     assert actions.index("email_failed") < actions.index("emailed")
+    # The admin who issued it is told on the bell (7 Dec 2026).
+    bell = api.get(f"{ADMIN}/notifications").json()["items"]
+    failed = [n for n in bell if n["kind"] == "INVOICE_EMAIL_FAILED"]
+    assert len(failed) == 1 and "Resend refused" in failed[0]["message"]
 
 
 def test_a_tenant_without_an_email_is_not_emailed_and_the_admin_is_told(

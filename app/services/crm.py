@@ -426,6 +426,19 @@ class CrmService:
         self._log(
             "created", lead, f"Lead {lead.reference} ({self._label(lead)}) was created{how}."[:500]
         )
+        if lead.source == LeadSource.META_ADS:  # the admin bell (7 Dec 2026)
+            from app.models.enums import NotificationKind
+            from app.services.notifications import notify
+
+            notify(
+                self.session,
+                NotificationKind.NEW_LEAD,
+                title="New lead from Meta Ads",
+                message=f"Lead {lead.reference} ({self._label(lead)}).",
+                link=f"/crm/leads/{lead.id}",
+                key=f"lead:{lead.id}",
+                to=[lead.owner_id],
+            )
         return lead
 
     def update(self, lead_id: uuid.UUID, values: dict[str, Any]) -> LeadRead:

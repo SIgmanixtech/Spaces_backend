@@ -189,6 +189,19 @@ class CustomerRentalService:
             },
             how=" from the client app",
         )
+        from app.models.enums import NotificationKind
+        from app.services.notifications import notify
+
+        notify(
+            self.session,
+            NotificationKind.NEW_LEAD,
+            title="Rental request",
+            message=f"Lead {lead.reference} asked to rent {space.name} at {prop.name} for "
+            f"{est.months} month(s) from {start_date:%d %b %Y}.",
+            link=f"/crm/leads/{lead.id}",
+            key=f"rental-request:{lead.id}:{space.id}",
+            to=[lead.owner_id],
+        )
         self.session.add(
             LeadInterest(
                 lead_id=lead.id,

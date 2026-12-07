@@ -203,7 +203,29 @@ class CustomerService:
             if group_id is not None and space.name not in message:
                 message = f"{space.name}: {message}"
             raise ConflictError(message) from None
+        if group_id is None:  # a group is announced once, after all of it is saved
+            self._tell_admins(created.id, "Booking request", "asked to book")
         return self.booking(created.id)
+
+    def _tell_admins(self, booking_id: uuid.UUID, title: str, did: str, seats: int = 1) -> None:
+        """The admin bell (7 Dec 2026), after the booking is saved."""
+        from app.models.enums import NotificationKind
+        from app.services.notifications import notify_now
+
+        booking = self.session.get(Booking, booking_id)
+        if booking is None:
+            return
+        space = self.session.get(Space, booking.space_id)
+        who = booking.customer_name or "A customer"
+        what = f"{seats} spaces" if seats > 1 else (space.name if space else "a space")
+        notify_now(
+            self.session,
+            NotificationKind.BOOKING_REQUEST,
+            title=title,
+            message=f"{who} {did} {what} ({booking.reference}). Confirm or reject it.",
+            link="/bookings",
+            key=f"booking:{booking.id}:{booking.start_at.isoformat()}",
+        )
 
     def book_group(
         self,
@@ -237,6 +259,8 @@ class CustomerService:
         except BaseException:
             self.session.rollback()
             raise
+        if made:
+            self._tell_admins(made[0], "Booking request", "asked to book", seats=len(made))
         rows = self.session.scalars(select(Booking).where(Booking.id.in_(made))).all()
         order = {booking_id: i for i, booking_id in enumerate(made)}
         return self._read(sorted(rows, key=lambda b: order[b.id]))
@@ -274,6 +298,7 @@ class CustomerService:
                 if not state.available
                 else "That time is no longer free. Choose another time."
             ) from None
+        self._tell_admins(booking.id, "Booking moved", "moved the booking of")
         return self.booking(booking.id)
 
     def _quote(
@@ -577,6 +602,19 @@ class CustomerService:
                         )
                     )
                 contract = made[0]
+            from app.models.enums import NotificationKind
+            from app.services.notifications import notify
+
+            notify(
+                self.session,
+                NotificationKind.CONTRACT_REQUEST,
+                title="Contract request",
+                message=f"{tenant.name if tenant else 'A customer'} asked for a contract "
+                f"from booking {booking.reference} ({contract.reference}). Approve or "
+                "reject it.",
+                link="/contracts",
+                key=f"contract-request:{contract.id}",
+            )
             commit(self.session)
         except BaseException:
             self.session.rollback()

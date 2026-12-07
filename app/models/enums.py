@@ -510,3 +510,17 @@ class PaymentMethod(StrEnum):
     CASH = "CASH"
     CARD = "CARD"
     OTHER = "OTHER"
+
+
+class NotificationKind(StrEnum):
+    """What an admin notification is about (owner request of 7 Dec 2026)."""
+
+    NEW_LEAD = "NEW_LEAD"  # from the client app or Meta Ads
+    BOOKING_REQUEST = "BOOKING_REQUEST"  # a customer asked for (or moved) a booking
+    CONTRACT_REQUEST = "CONTRACT_REQUEST"  # a customer asked to turn a booking into one
+    HOLD_EXTENSION = "HOLD_EXTENSION"  # a customer asked for more time on a held space
+    FOLLOW_UP_DUE = "FOLLOW_UP_DUE"  # a lead follow-up due today or overdue
+    LEAD_CHECK_BACK = "LEAD_CHECK_BACK"  # an on-hold lead's check-back date has come
+    CONTRACT_ENDING = "CONTRACT_ENDING"  # an active contract ends within 60 days
+    HOLD_ENDING = "HOLD_ENDING"  # a pending contract's hold ends within a day
+    INVOICE_EMAIL_FAILED = "INVOICE_EMAIL_FAILED"  # an invoice could not be emailed

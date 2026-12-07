@@ -35,6 +35,7 @@ from app.models.invoice import (
 )
 from app.models.layout import Layout
 from app.models.meta import MetaLeadEvent, MetaLeadForm
+from app.models.notification import Notification
 from app.models.payment_hold import PaymentHold
 from app.models.pricing import BillingProfile, PricingRule
 from app.models.property import Property
@@ -66,6 +67,7 @@ __all__ = [
     "Building",
     "Floor",
     "Layout",
+    "Notification",
     "Account",
     "Invoice",
     "InvoiceLine",
