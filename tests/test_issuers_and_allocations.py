@@ -3,10 +3,13 @@
 details (owner request of 14 Dec 2026, migration 0037). Every name, GSTIN and amount here
 is invented. Needs the migrated test database."""
 
+import uuid
 from datetime import timedelta
 from decimal import Decimal
 
+import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy.orm import Session
 
 from app.services.occupancy import business_today
 from tests.sellers import sign, verify
@@ -315,6 +318,45 @@ def test_a_billing_month_compares_expected_with_billed_and_never_makes_invoices(
     assert Decimal(row["expected_rent"]) > 0 and row["drafts"] == 2
     upkeep = read(api, made["MAINTENANCE"])
     assert Decimal(row["billed"]) == Decimal(lease["total"]) + Decimal(upkeep["total"])
+    before_gst = Decimal(lease["taxable"]) + Decimal(upkeep["taxable"])
+    assert Decimal(row["billed_before_gst"]) == before_gst
+    expected = Decimal(row["expected_rent"]) + Decimal(row["expected_maintenance"])
+    assert Decimal(row["difference"]) == before_gst - expected
     assert Decimal(row["issued"]) == Decimal(row["paid"]) == Decimal(row["outstanding"]) == 0
     assert len(invoices(api)) == before  # opening a month never makes an invoice
     assert api.get(f"{ADMIN}/billing-month", params={"month": "2026-13"}).status_code == 422
+
+
+def test_one_lakh_shared_fifty_fifty_gives_two_internal_shares_and_no_invoice(
+    db_session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Owner's example: a customer charge of Rs 1,00,000 on a space shared 50/50 is one
+    customer invoice; Shiva Juluri and Madhu Bezwada get Rs 50,000 each, internally."""
+    from types import SimpleNamespace
+
+    from app.models.company import CompanyProfile
+    from app.models.invoice import Invoice, InvoiceAllocation
+    from app.services import issuers
+
+    shiva = CompanyProfile(legal_name="Shiva Juluri", entity_type="INDIVIDUAL")
+    madhu = CompanyProfile(legal_name="Madhu Bezwada", entity_type="INDIVIDUAL")
+    db_session.add_all([shiva, madhu])
+    db_session.flush()
+    space = uuid.uuid4()
+    rules = [
+        SimpleNamespace(participant_id=p.id, share_percent=Decimal("50")) for p in (shiva, madhu)
+    ]
+    monkeypatch.setattr(issuers, "invoice_spaces", lambda s, i: [space])
+    monkeypatch.setattr(issuers, "rules_on", lambda s, ids, day: {space: rules})
+    added: list[object] = []
+    recorder = SimpleNamespace(execute=db_session.execute, add=added.append)
+    invoice = SimpleNamespace(id=uuid.uuid4(), period_start=TODAY, invoice_date=TODAY)
+    shares = issuers.allocate(recorder, invoice, Decimal("100000.00"))  # type: ignore[arg-type]
+    assert [(s.participant_name, s.amount) for s in shares] == [
+        ("Madhu Bezwada", Decimal("50000.00")),
+        ("Shiva Juluri", Decimal("50000.00")),
+    ]
+    assert all(s.base_amount == Decimal("100000.00") for s in shares)
+    assert all(isinstance(row, InvoiceAllocation) for row in added)  # never an Invoice
+    assert not any(isinstance(row, Invoice) for row in added)
+    db_session.rollback()

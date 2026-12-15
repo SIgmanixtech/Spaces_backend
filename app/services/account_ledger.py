@@ -96,6 +96,7 @@ def ledger(
             "period_end": i.period_end,
             "financial_year": financial_year(day),
             "month": f"{day:%Y-%m}",
+            "taxable": r.taxable,
             "total": r.total,
             "paid": r.paid,
             "outstanding": r.outstanding,
@@ -119,8 +120,10 @@ def billing_month(
 ) -> list[dict[str, Any]]:
     """Expected charges against what was billed, issued and paid, per contract active in
     the month (YYYY-MM). Read only: it never makes or issues an invoice. Expected amounts
-    are the contract's monthly rent and maintenance as stored (a part month is not prorated
-    here; the invoice shows what was billed)."""
+    are the contract's monthly rent and maintenance as stored, before GST (a part month is
+    not prorated here; the invoice shows what was billed). `difference` compares like with
+    like: billed before GST minus expected. `billed`, `issued`, `paid` and `outstanding`
+    include GST, as the invoices do."""
     import calendar
 
     year, mon = (int(x) for x in month.split("-"))
@@ -157,6 +160,10 @@ def billing_month(
                 "expected_rent": c.monthly_rent or zero,
                 "expected_maintenance": c.maintenance_charge or zero,
                 "billed": sum((r["total"] for r in mine), zero),
+                "billed_before_gst": sum((r["taxable"] for r in mine), zero),
+                "difference": sum((r["taxable"] for r in mine), zero)
+                - (c.monthly_rent or zero)
+                - (c.maintenance_charge or zero),
                 "drafts": sum(1 for r in mine if r["status"] == "DRAFT"),
                 "issued": sum((r["total"] for r in issued), zero),
                 "paid": sum((r["paid"] for r in issued), zero),

@@ -407,6 +407,7 @@ class LedgerRow(ReadSchema):
     period_end: date | None
     financial_year: str = Field(description="April to March, e.g. 2026-27.")
     month: str = Field(description="Billing month, YYYY-MM, from the period start.")
+    taxable: Decimal = Field(description="Before GST.")
     total: Decimal
     paid: Decimal
     outstanding: Decimal
@@ -424,6 +425,10 @@ class BillingRow(ReadSchema):
     expected_rent: Decimal
     expected_maintenance: Decimal
     billed: Decimal = Field(description="Drafts and issued invoices for the month, not cancelled.")
+    billed_before_gst: Decimal = Field(description="The same invoices before GST.")
+    difference: Decimal = Field(
+        description="Billed before GST minus expected rent and maintenance. Negative: under-billed."
+    )
     drafts: int
     issued: Decimal
     paid: Decimal = Field(description="Verified payments on its issued invoices.")
