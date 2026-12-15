@@ -42,6 +42,13 @@ class Tenant(UUIDPrimaryKeyMixin, TimestampMixin, ArchivableMixin, Base):
     __table_args__ = (
         enum_check("status", TenantStatus),
         CheckConstraint(
+            "entity_type IS NULL OR entity_type IN ('COMPANY', 'INDIVIDUAL')",
+            name="entity_type_valid",
+        ),
+        CheckConstraint(
+            "verification_status IN ('UNVERIFIED', 'VERIFIED')", name="verification_status_valid"
+        ),
+        CheckConstraint(
             "client_activated_at IS NULL OR client_invited_at IS NOT NULL",
             name="activated_after_invited",
         ),
@@ -92,6 +99,15 @@ class Tenant(UUIDPrimaryKeyMixin, TimestampMixin, ArchivableMixin, Base):
     cin: Mapped[str | None] = mapped_column(String(21))
     # The member's own PAN (17 Nov 2026), never the company's (that is ``pan``).
     personal_pan: Mapped[str | None] = mapped_column(String(10))
+    # 14 Dec 2026: a person or a company; for a person, the father's name; where bills go;
+    # an emergency contact; and whether the identity details were checked.
+    entity_type: Mapped[str | None] = mapped_column(String(12))
+    father_name: Mapped[str | None] = mapped_column(String(200))
+    billing_address: Mapped[str | None] = mapped_column(String(500))
+    emergency_contact: Mapped[str | None] = mapped_column(String(200))
+    verification_status: Mapped[str] = mapped_column(
+        String(12), nullable=False, server_default="UNVERIFIED"
+    )
     # A PNG or JPEG image of the signature (14 Nov 2026), stored privately; read only
     # through a short-lived signed link, by administrators. A signature asset only: it never
     # marks a contract or agreement as signed.
@@ -306,3 +322,70 @@ class TenantOccupancy(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     billing_frequency: Mapped[str | None] = mapped_column(String(16))
     gst_treatment: Mapped[str | None] = mapped_column(String(16))
     gst_rate: Mapped[Decimal | None] = mapped_column(Numeric(5, 2))
+
+
+TENANT_DOCUMENT_TYPES = (
+    "PAN_CARD",
+    "AADHAAR",
+    "GST_CERTIFICATE",
+    "INCORPORATION_CERTIFICATE",
+    "ADDRESS_PROOF",
+    "PHOTO",
+    "AUTHORISATION_LETTER",
+    "SIGNED_AGREEMENT",
+    "OTHER",
+)
+TENANT_DOCUMENT_STATUSES = ("PENDING", "RECEIVED", "VERIFIED", "REJECTED")
+
+
+class TenantDocument(UUIDPrimaryKeyMixin, TimestampMixin, Base):
+    """One entry of a tenant's document register (Phase 2, 15 Dec 2026): a document
+    expected or received, with an optional private file. Only the last four characters of
+    an identity number are kept; the full number is never stored."""
+
+    __tablename__ = "tenant_documents"
+    __table_args__ = (
+        CheckConstraint(
+            "document_type IN (" + ", ".join(f"'{t}'" for t in TENANT_DOCUMENT_TYPES) + ")",
+            name="document_type_known",
+        ),
+        CheckConstraint(
+            "status IN (" + ", ".join(f"'{s}'" for s in TENANT_DOCUMENT_STATUSES) + ")",
+            name="status_known",
+        ),
+        CheckConstraint("number_last4 IS NULL OR length(number_last4) <= 4", name="last4_only"),
+        CheckConstraint(
+            "(storage_path IS NULL) = (size_bytes IS NULL)"
+            " AND (size_bytes IS NULL OR size_bytes > 0)",
+            name="file_complete",
+        ),
+        CheckConstraint(
+            "status <> 'VERIFIED' OR (verified_at IS NOT NULL AND storage_path IS NOT NULL)",
+            name="verified_has_file",
+        ),
+        Index("ix_tenant_documents_tenant", "tenant_id", "document_type"),
+    )
+
+    tenant_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("tenants.id", ondelete="RESTRICT"), nullable=False
+    )
+    document_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    title: Mapped[str | None] = mapped_column(String(200))
+    number_last4: Mapped[str | None] = mapped_column(String(4))
+    status: Mapped[str] = mapped_column(
+        String(16), nullable=False, server_default=text("'PENDING'")
+    )
+    expiry_date: Mapped[date | None] = mapped_column(Date)
+    notes: Mapped[str | None] = mapped_column(Text)
+    storage_path: Mapped[str | None] = mapped_column(String(500))
+    file_name: Mapped[str | None] = mapped_column(String(255))
+    content_type: Mapped[str | None] = mapped_column(String(100))
+    size_bytes: Mapped[int | None] = mapped_column(Integer)
+    uploaded_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    verified_by: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("app_users.id", ondelete="SET NULL")
+    )
+    created_by: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("app_users.id", ondelete="SET NULL")
+    )

@@ -94,13 +94,12 @@ class Settings(BaseSettings):
     # surprise. Admins can always make them from Accounts > Invoices. Never issues one.
     monthly_invoice_drafts_enabled: bool = False
 
-    # Email through Resend (owner request of 5 Dec 2026): each invoice is emailed to its
-    # tenant, with the PDF, when it is issued. Off unless set. The key is never logged or
-    # returned. EMAIL_REDIRECT_TO sends every email to that one address instead of the
-    # real recipient (for staging, so real tenants are never written to by mistake).
+    # Email through Resend (owner request of 5 Dec 2026): an admin emails an issued invoice
+    # to its tenant, with the PDF (14 Dec 2026: never automatically when issued). The key
+    # is never logged or returned. EMAIL_REDIRECT_TO sends every email to that one address
+    # instead of the real recipient (for staging, so real tenants are never written to).
     resend_api_key: SecretStr | None = None
     email_from: str = "SIGMANIX SPACES <billing@sigmanixspaces.com>"
-    invoice_emails_enabled: bool = False
     email_redirect_to: str | None = None
 
     @field_validator("business_timezone")

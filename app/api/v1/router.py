@@ -33,6 +33,7 @@ from app.api.v1.endpoints import (
     floors,
     health,
     invoices,
+    issuers,
     layouts,
     meta_leads,
     notifications,
@@ -43,6 +44,7 @@ from app.api.v1.endpoints import (
     public,
     reimbursements,
     spaces,
+    tenant_documents,
     tenants,
 )
 
@@ -59,6 +61,7 @@ ADMIN_ROUTERS = (
     amenities.router,
     tenants.router,
     tenants.occupancy_router,
+    tenant_documents.router,
     assets.router,
     files.router,
     contracts.router,
@@ -76,6 +79,7 @@ ADMIN_ROUTERS = (
     accounts.router,
     invoices.router,
     notifications.router,
+    issuers.router,
 )
 
 admin_api = APIRouter(prefix="/admin")

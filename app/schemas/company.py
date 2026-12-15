@@ -2,7 +2,7 @@
 
 import uuid
 from datetime import datetime
-from typing import ClassVar
+from typing import ClassVar, Literal
 
 from pydantic import Field, field_validator
 
@@ -70,6 +70,15 @@ class CompanyProfileCreate(_Tidy):
     )
     lease_sac_code: str | None = Field(default=None, pattern=SAC_PATTERN)
     maintenance_sac_code: str | None = Field(default=None, pattern=SAC_PATTERN)
+    entity_type: Literal["COMPANY", "INDIVIDUAL"] | None = Field(
+        default=None, description="A company, or a person (e.g. an allocation participant)."
+    )
+    brand_names: list[str] | None = Field(
+        default=None,
+        max_length=10,
+        description="Names it trades under, e.g. Sigmanix Tech Solutions. Not a separate "
+        "legal entity.",
+    )
 
 
 class CompanyProfileUpdate(_Tidy, UpdateSchema):
@@ -96,6 +105,15 @@ class CompanyProfileUpdate(_Tidy, UpdateSchema):
     )
     lease_sac_code: str | None = Field(default=None, pattern=SAC_PATTERN)
     maintenance_sac_code: str | None = Field(default=None, pattern=SAC_PATTERN)
+    entity_type: Literal["COMPANY", "INDIVIDUAL"] | None = Field(
+        default=None, description="A company, or a person (e.g. an allocation participant)."
+    )
+    brand_names: list[str] | None = Field(
+        default=None,
+        max_length=10,
+        description="Names it trades under, e.g. Sigmanix Tech Solutions. Not a separate "
+        "legal entity.",
+    )
 
 
 class InvoiceNumbers(ReadSchema):
@@ -140,6 +158,11 @@ class CompanyProfileRead(ReadSchema):
     lease_sac_code: str | None = None
     maintenance_sac_code: str | None = None
     has_signature: bool = False
+    entity_type: Literal["COMPANY", "INDIVIDUAL"] = "COMPANY"
+    brand_names: list[str] = Field(default_factory=list)
+    verification_status: Literal["UNVERIFIED", "VERIFIED"] = "UNVERIFIED"
+    verified_at: datetime | None = None
+    verification_note: str | None = None
     invoice_numbers: InvoiceNumbers | None = Field(default=None, description="Null: no GSTIN.")
     properties: list[ProfileProperty]
     created_at: datetime
@@ -152,3 +175,8 @@ class ProfileProperties(InputSchema):
         description="Every property this profile owns. A property listed here moves from "
         "any other profile; properties not listed are unlinked from this one.",
     )
+
+
+class Verification(InputSchema):
+    verified: bool = Field(description="True: its legal, tax and bank details were checked.")
+    note: str | None = Field(default=None, max_length=2000, description="Needed to unverify.")

@@ -1,6 +1,7 @@
 # ruff: noqa: F811  (pytest fixtures shared from other test modules)
-"""Each invoice emailed to its tenant with its PDF (owner request of 5 Dec 2026). Resend is
-replaced by a fake here: nothing is ever sent. Every name and address is invented."""
+"""Each invoice emailed to its tenant with its PDF (owner request of 5 Dec 2026), only when
+an admin sends it (14 Dec 2026: issuing never does). Resend is replaced by a fake here:
+nothing is ever sent. Every name and address is invented."""
 
 import base64
 import uuid
@@ -40,9 +41,14 @@ def resend(monkeypatch: pytest.MonkeyPatch) -> FakeResend:
     monkeypatch.setattr(email_module.httpx, "post", fake)
     settings = get_settings()
     monkeypatch.setattr(settings, "resend_api_key", SecretStr(KEY))
-    monkeypatch.setattr(settings, "invoice_emails_enabled", True)
     monkeypatch.setattr(settings, "email_redirect_to", None)
     return fake
+
+
+def email(api: TestClient, invoice: dict, code: int = 200) -> dict:
+    response = api.post(f"{ADMIN}/invoices/{invoice['id']}/email")
+    assert response.status_code == code, response.text
+    return response.json()
 
 
 def issue(api: TestClient, invoice: dict) -> dict:
@@ -63,13 +69,15 @@ def history(db_session: Session, invoice_id: str) -> list[tuple[str, str]]:
     ]
 
 
-def test_an_issued_invoice_is_emailed_to_its_tenant_with_its_pdf(
+def test_issuing_never_emails_and_the_button_sends_the_pdf_once(
     api: TestClient, hub: dict, storage: object, resend: FakeResend, db_session: Session
 ) -> None:
     seller(api, hub)
     lease = drafts(api, hub)["LEASE"]
+    assert email(api, lease, 409)["detail"].startswith("Only an issued invoice")  # a draft
     issued = issue(api, lease)
-    assert (issued["emailed_to"], issued["email_problem"]) == ("o***@acme.example", None)
+    assert resend.sent == [] and issued["email_status"] == "NOT_SENT"  # issuing sends nothing
+    assert email(api, lease) == {"emailed_to": "o***@acme.example", "problem": None}
     [mail] = resend.sent
     body, headers = mail["json"], mail["headers"]
     assert body["to"] == ["ops@acme.example"]
@@ -81,28 +89,19 @@ def test_an_issued_invoice_is_emailed_to_its_tenant_with_its_pdf(
     assert attachment["filename"] == f"{issued['invoice_number']}.pdf"
     assert base64.b64decode(attachment["content"]).startswith(b"%PDF")
     assert headers["Authorization"] == f"Bearer {KEY}"
-    assert headers["Idempotency-Key"] == f"invoice-{lease['id']}-issued"
+    assert headers["Idempotency-Key"] == f"invoice-{lease['id']}-attempt-1"
+    now = read(api, lease)
+    assert (now["email_status"], now["email_recipient"], now["email_attempts"]) == (
+        "SENT",
+        "o***@acme.example",
+        1,
+    )
+    assert now["email_sent_at"] and now["email_error"] is None
+    # A second click straight after sends nothing more.
+    assert "a moment ago" in email(api, lease, 409)["detail"] and len(resend.sent) == 1
     entries = history(db_session, lease["id"])
     assert ("emailed" in [a for a, _ in entries]) and not any(
         "ops@acme.example" in m or KEY in m for _, m in entries
-    )
-
-
-def test_nothing_is_sent_when_switched_off_and_drafts_are_never_sent(
-    api: TestClient, hub: dict, storage: object, resend: FakeResend, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    seller(api, hub)
-    made = drafts(api, hub)
-    refused = api.post(f"{ADMIN}/invoices/{made['LEASE']['id']}/email")
-    assert refused.status_code == 409 and "issued" in refused.json()["detail"]
-    monkeypatch.setattr(get_settings(), "invoice_emails_enabled", False)
-    issued = issue(api, made["LEASE"])
-    assert issued["emailed_to"] is None and resend.sent == []
-    # Still possible by hand.
-    sent = api.post(f"{ADMIN}/invoices/{made['LEASE']['id']}/email").json()
-    assert sent == {"emailed_to": "o***@acme.example", "problem": None}
-    assert resend.sent[0]["headers"]["Idempotency-Key"].startswith(
-        f"invoice-{made['LEASE']['id']}-again-"
     )
 
 
@@ -111,31 +110,35 @@ def test_staging_sends_every_email_to_the_test_address(
 ) -> None:
     monkeypatch.setattr(get_settings(), "email_redirect_to", "inbox@example.com")
     seller(api, hub)
-    issue(api, drafts(api, hub)["LEASE"])
+    lease = drafts(api, hub)["LEASE"]
+    issue(api, lease)
+    email(api, lease)
     [mail] = resend.sent
     assert mail["json"]["to"] == ["inbox@example.com"]
     assert mail["json"]["subject"].startswith("[Test, for ops@acme.example] Invoice ")
 
 
-def test_a_failed_email_keeps_the_invoice_issued_and_can_be_sent_again(
+def test_a_failed_email_is_recorded_and_can_be_retried(
     api: TestClient, hub: dict, storage: object, resend: FakeResend, db_session: Session
 ) -> None:
     seller(api, hub)
     lease = drafts(api, hub)["LEASE"]
+    issue(api, lease)
     resend.status = 422
-    issued = issue(api, lease)
-    assert issued["status"] == "ISSUED" and issued["emailed_to"] is None
-    assert "Resend refused the email (422)" in issued["email_problem"]
-    assert read(api, lease)["status"] == "ISSUED"
+    failed = email(api, lease)
+    assert failed["emailed_to"] is None and "Resend refused the email (422)" in failed["problem"]
+    now = read(api, lease)
+    assert (now["status"], now["email_status"]) == ("ISSUED", "FAILED")
+    assert "Resend refused" in now["email_error"]
     resend.status = 200
-    again = api.post(f"{ADMIN}/invoices/{lease['id']}/email").json()
-    assert again["emailed_to"] == "o***@acme.example"
+    assert email(api, lease)["emailed_to"] == "o***@acme.example"
+    now = read(api, lease)
+    assert (now["email_status"], now["email_attempts"], now["email_error"]) == ("SENT", 2, None)
     actions = [a for a, _ in history(db_session, lease["id"])]
     assert actions.index("email_failed") < actions.index("emailed")
-    # The admin who issued it is told on the bell (7 Dec 2026).
     bell = api.get(f"{ADMIN}/notifications").json()["items"]
-    failed = [n for n in bell if n["kind"] == "INVOICE_EMAIL_FAILED"]
-    assert len(failed) == 1 and "Resend refused" in failed[0]["message"]
+    failed_bell = [n for n in bell if n["kind"] == "INVOICE_EMAIL_FAILED"]
+    assert len(failed_bell) == 1 and "Resend refused" in failed_bell[0]["message"]
 
 
 def test_a_tenant_without_an_email_is_not_emailed_and_the_admin_is_told(
@@ -146,9 +149,10 @@ def test_a_tenant_without_an_email_is_not_emailed_and_the_admin_is_told(
     tenant_id = api.get(f"{ADMIN}/tenants").json()["items"][0]["id"]
     cleared = api.patch(f"{ADMIN}/tenants/{tenant_id}", json={"email": None})
     assert cleared.status_code == 200, cleared.text
-    issued = issue(api, lease)
-    assert issued["emailed_to"] is None and "no email address" in issued["email_problem"]
-    assert resend.sent == []
+    issue(api, lease)
+    sent = email(api, lease)
+    assert sent["emailed_to"] is None and "no email address" in sent["problem"]
+    assert read(api, lease)["email_status"] == "FAILED" and resend.sent == []
 
 
 def test_without_a_key_nothing_can_be_emailed(
@@ -157,7 +161,6 @@ def test_without_a_key_nothing_can_be_emailed(
     monkeypatch.setattr(get_settings(), "resend_api_key", None)
     seller(api, hub)
     lease = drafts(api, hub)["LEASE"]
-    assert issue(api, lease)["emailed_to"] is None
-    refused = api.post(f"{ADMIN}/invoices/{lease['id']}/email")
-    assert refused.status_code == 409 and "not set up" in refused.json()["detail"]
+    issue(api, lease)
+    assert "not set up" in email(api, lease, 409)["detail"]
     assert resend.sent == []

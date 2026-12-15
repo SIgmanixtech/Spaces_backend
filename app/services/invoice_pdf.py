@@ -86,15 +86,37 @@ SAC = {
 }
 
 
-def _seller(session: Session, invoice: Invoice, tenant_id: uuid.UUID) -> CompanyProfile | None:
-    """The company of the contract's or booking's property. Without either, the company of
-    the tenant's properties when they all have the same one; never a guess."""
+def invoice_place(session: Session, invoice: Invoice) -> tuple[uuid.UUID | None, uuid.UUID | None]:
+    """The property and space the invoice is for, from its contract or booking."""
     if invoice.contract_id is not None:
-        properties = select(TenantOccupancy.property_id).where(
-            TenantOccupancy.id == invoice.contract_id
-        )
+        row = session.execute(
+            select(TenantOccupancy.property_id, TenantOccupancy.space_id).where(
+                TenantOccupancy.id == invoice.contract_id
+            )
+        ).one_or_none()
     elif invoice.booking_id is not None:
-        properties = select(Booking.property_id).where(Booking.id == invoice.booking_id)
+        row = session.execute(
+            select(Booking.property_id, Booking.space_id).where(Booking.id == invoice.booking_id)
+        ).one_or_none()
+    else:
+        row = None
+    return (row[0], row[1]) if row else (None, None)
+
+
+def _seller(session: Session, invoice: Invoice, tenant_id: uuid.UUID) -> CompanyProfile | None:
+    """The issuer (14 Dec 2026): the one chosen on the invoice, else the space's default
+    issuer, else the company of the contract's or booking's property. Without a contract
+    or booking, the company of the tenant's properties when they all have the same one;
+    never a guess."""
+    if invoice.issuer_profile_id is not None:
+        return session.get(CompanyProfile, invoice.issuer_profile_id)
+    property_id, space_id = invoice_place(session, invoice)
+    if space_id is not None:
+        default = session.scalar(select(Space.default_issuer_id).where(Space.id == space_id))
+        if default is not None:
+            return session.get(CompanyProfile, default)
+    if property_id is not None:
+        properties = select(Property.id).where(Property.id == property_id)
     else:
         properties = (
             select(TenantOccupancy.property_id)
@@ -106,6 +128,14 @@ def _seller(session: Session, invoice: Invoice, tenant_id: uuid.UUID) -> Company
     )
     only = found.pop() if len(found) == 1 else None
     return session.get(CompanyProfile, only) if only else None
+
+
+def resolve_issuer(session: Session, invoice: Invoice) -> CompanyProfile | None:
+    """Who issues (or issued) the invoice, as a profile."""
+    tenant_id = session.scalars(
+        select(Account.tenant_id).where(Account.id == invoice.account_id)
+    ).one()
+    return _seller(session, invoice, tenant_id)
 
 
 def seller_signature(session: Session, invoice: Invoice) -> str | None:

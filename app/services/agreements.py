@@ -94,6 +94,14 @@ COMPANY_KEYS = (
     "pan",
     "cin",
 )
+# Company-only customer fields, never required when the customer is a person.
+INDIVIDUAL_OPTIONAL = {
+    "customer.cin",
+    "customer.gstin",
+    "customer.company_name",
+    "customer.representative_name",
+    "customer.representative_designation",
+}
 # Tenant record -> agreement customer field, for the admin's explicit prefill.
 TENANT_PREFILL = {
     "address": "registered_address",
@@ -157,7 +165,24 @@ CUSTOMER_FIELDS: dict[str, CustomerField] = {
 
 # --- what a template may contain ---------------------------------------------------------------
 
+# Rows of a space schedule (15 Dec 2026), one per space with its own dates and amounts:
+# {%tr for space in spaces %} for this contract (every seat of a several-seat contract), or
+# {%tr for space in tenant_spaces %} for all of the tenant's current contracts at this
+# property, so one agreement can list two cabins without merging their contracts.
+SPACE_ROW = {
+    "space.name": "Space row: space name",
+    "space.code": "Space row: space code",
+    "space.floor": "Space row: floor",
+    "space.portion": "Space row: portion",
+    "space.contract": "Space row: contract reference",
+    "space.start_date": "Space row: commencement date",
+    "space.end_date": "Space row: end date",
+    "space.rent": "Space row: monthly rent",
+    "space.maintenance": "Space row: monthly maintenance",
+    "space.deposit": "Space row: security deposit",
+}
 COMMON_PLACEHOLDERS = {
+    **SPACE_ROW,
     "contract.reference": "Contract reference",
     "contract.type": "Contract type",
     "contract.start_date": "Start date",
@@ -1154,7 +1179,11 @@ class AgreementService:
         source: dict[str, str | None] = {
             "legal_name": (tenant.company_name or tenant.name) if tenant else None,
             "company_name": tenant.company_name if tenant else None,
-            "entity_type": ("COMPANY" if tenant and tenant.company_name else None),
+            "entity_type": (
+                (tenant.entity_type or ("COMPANY" if tenant.company_name else None))
+                if tenant
+                else None
+            ),
             "email": tenant.email if tenant else None,
             "phone": tenant.phone if tenant else None,
         }
@@ -1386,6 +1415,9 @@ class AgreementService:
             available[name] = entered.get(spec["key"])
             if not spec.get("required"):
                 optional.add(name)
+        if details.get("entity_type") == "INDIVIDUAL":
+            # A person has no CIN, GSTIN or company (14 Dec 2026): never required of them.
+            optional |= INDIVIDUAL_OPTIONAL
         labels = allowed_placeholders(ContractType(template.contract_type), template.custom_fields)
         values: dict[str, Any] = {}
         missing: list[str] = []
@@ -1399,8 +1431,10 @@ class AgreementService:
                         "Membership table (needs the agreed fee on the contract and a monthly "
                         "pricing rule with GST for the space)"
                     )
+        if any(n.startswith("space.") for n in template.placeholders):
+            values["spaces"], values["tenant_spaces"] = self._space_rows(contract)
         for name in template.placeholders:
-            if name.startswith("item."):
+            if name.startswith(("item.", "space.")):
                 continue  # a loop variable, filled row by row
             value = available.get(name)
             if value is None or value == "":
@@ -1417,10 +1451,54 @@ class AgreementService:
                 and spec["label"] not in missing
             ):
                 missing.append(spec["label"])
+        person = details.get("entity_type") == "INDIVIDUAL"
         for key in template.required_fields:
+            if person and f"customer.{key}" in INDIVIDUAL_OPTIONAL:
+                continue  # a template's company fields are never asked of a person
             if not details.get(key) and CUSTOMER_FIELDS[key].label not in missing:
                 missing.append(CUSTOMER_FIELDS[key].label)
         return values, missing
+
+    def _space_rows(
+        self, contract: TenantOccupancy
+    ) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
+        """This contract's spaces, and all of the tenant's current contracts at the same
+        property: each with its own dates and amounts, as stored on its contract."""
+        from app.services.coworking_terms import money
+
+        def row(c: TenantOccupancy) -> dict[str, str]:
+            space = self.session.get(Space, c.space_id) if c.space_id else None
+            floor = self.session.get(Floor, space.floor_id) if space and space.floor_id else None
+            parent = (
+                self.session.get(Space, space.parent_space_id)
+                if space and space.parent_space_id
+                else None
+            )
+            amount = lambda v: money(v) if v is not None else ""  # noqa: E731
+            return {
+                "name": space.name if space else "The whole property",
+                "code": (space.code or "") if space else "",
+                "floor": floor.name if floor else "",
+                "portion": parent.name if parent and parent.space_type == "PORTION" else "",
+                "contract": c.reference,
+                "start_date": f"{c.start_date:%d %b %Y}",
+                "end_date": f"{c.end_date:%d %b %Y}" if c.end_date else "Ongoing",
+                "rent": amount(c.monthly_rent),
+                "maintenance": amount(c.maintenance_charge),
+                "deposit": amount(c.security_deposit),
+            }
+
+        own = [row(c) for c in group_members(self.session, contract)]
+        current = self.session.scalars(
+            select(TenantOccupancy)
+            .where(
+                TenantOccupancy.tenant_id == contract.tenant_id,
+                TenantOccupancy.property_id == contract.property_id,
+                TenantOccupancy.status.in_((ContractStatus.ACTIVE, ContractStatus.PENDING)),
+            )
+            .order_by(TenantOccupancy.start_date, TenantOccupancy.reference)
+        )
+        return own, [row(c) for c in current]
 
     def _facts(self, contract: TenantOccupancy, contract_type: ContractType) -> dict[str, Any]:
         prop = self.session.get(Property, contract.property_id)
@@ -1575,7 +1653,7 @@ class AgreementService:
             "company_name": tenant.company_name,
             "email": tenant.email,
             "phone": tenant.phone,
-            "entity_type": "COMPANY" if tenant.company_name else None,
+            "entity_type": tenant.entity_type or ("COMPANY" if tenant.company_name else None),
         }
         return {k: v for k, v in out.items() if v}
 

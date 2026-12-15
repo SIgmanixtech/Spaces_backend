@@ -132,6 +132,12 @@ ACTION_LABELS = {
     "emailed": "Emailed",
     "email_failed": "Email not sent",
     "email_skipped": "Not emailed",
+    "verified": "Verified",
+    "unverified": "Verification removed",
+    "owners_set": "Owners set",
+    "issuers_set": "Invoicing companies set",
+    "issuer_set": "Default issuer set",
+    "allocation_set": "Internal allocation set",
 }
 # The record each kind of entry points at, to see whether it still exists.
 MODELS: dict[str, type[Base]] = {

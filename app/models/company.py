@@ -2,11 +2,32 @@
 agreements (the licensor or lessor). Several properties may share one profile; a property
 has at most one (properties.company_profile_id). Generating an agreement copies the
 profile's values into the document, so later edits never change a generated or signed
-agreement. Admin only. No Aadhaar."""
+agreement. Admin only. No Aadhaar.
+
+Migration 0037 (owner request of 14 Dec 2026): a profile is a company or a person;
+``brand_names`` are names it trades under (Sigmanix Tech Solutions for Sigmanix Ventures),
+never a separate legal entity; it issues invoices only once its legal and tax details are
+marked verified. Properties record their owners (property_owners) apart from the
+companies allowed to invoice for them (property_issuers), and a space may have a default
+issuer. Allocation participants (Madhu, Shiva Juluri) are profiles too; their shares of a
+space are internal (space_allocations), never invoices."""
 
 import uuid
+from datetime import date, datetime
+from decimal import Decimal
 
-from sqlalchemy import CheckConstraint, ForeignKey, String, Text
+from sqlalchemy import (
+    CheckConstraint,
+    Date,
+    DateTime,
+    ForeignKey,
+    Index,
+    Numeric,
+    String,
+    Text,
+    UniqueConstraint,
+)
+from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.base import Base
@@ -26,6 +47,13 @@ class CompanyProfile(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         CheckConstraint(
             "maintenance_sac_code IS NULL OR maintenance_sac_code ~ '^[0-9]{6}$'",
             name="maintenance_sac_code_format",
+        ),
+        CheckConstraint("entity_type IN ('COMPANY', 'INDIVIDUAL')", name="entity_type_valid"),
+        CheckConstraint(
+            "verification_status IN ('UNVERIFIED', 'VERIFIED')", name="verification_status_valid"
+        ),
+        CheckConstraint(
+            "(verification_status = 'VERIFIED') = (verified_at IS NOT NULL)", name="verified_when"
         ),
     )
 
@@ -53,9 +81,83 @@ class CompanyProfile(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     maintenance_sac_code: Mapped[str | None] = mapped_column(String(6))
     signature_path: Mapped[str | None] = mapped_column(String(500))
     notes: Mapped[str | None] = mapped_column(Text)
+    entity_type: Mapped[str] = mapped_column(String(12), nullable=False, server_default="COMPANY")
+    brand_names: Mapped[list[str]] = mapped_column(
+        ARRAY(String(200)), nullable=False, server_default="{}"
+    )
+    verification_status: Mapped[str] = mapped_column(
+        String(12), nullable=False, server_default="UNVERIFIED"
+    )
+    verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    verified_by: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("app_users.id", ondelete="SET NULL")
+    )
+    verification_note: Mapped[str | None] = mapped_column(Text)
     created_by: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("app_users.id", ondelete="SET NULL")
     )
     updated_by: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("app_users.id", ondelete="SET NULL")
+    )
+
+
+class PropertyOwner(UUIDPrimaryKeyMixin, TimestampMixin, Base):
+    """Who owns a property and how much of it (the legal owner, not who invoices)."""
+
+    __tablename__ = "property_owners"
+    __table_args__ = (
+        UniqueConstraint("property_id", "company_profile_id", name="uq_property_owners_owner"),
+        CheckConstraint("share_percent > 0 AND share_percent <= 100", name="share_range"),
+    )
+
+    property_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("properties.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    company_profile_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("company_profiles.id", ondelete="RESTRICT"), nullable=False
+    )
+    share_percent: Mapped[Decimal] = mapped_column(Numeric(5, 2), nullable=False)
+
+
+class PropertyIssuer(UUIDPrimaryKeyMixin, TimestampMixin, Base):
+    """A company allowed to issue invoices for a property's spaces."""
+
+    __tablename__ = "property_issuers"
+    __table_args__ = (
+        UniqueConstraint("property_id", "company_profile_id", name="uq_property_issuers_issuer"),
+    )
+
+    property_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("properties.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    company_profile_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("company_profiles.id", ondelete="RESTRICT"), nullable=False
+    )
+
+
+class SpaceAllocation(UUIDPrimaryKeyMixin, TimestampMixin, Base):
+    """An internal share of a space's amount for a participant (Madhu, Shiva Juluri), from
+    a date. The shares of a space on any day add up to 100%. Never an invoice: it does not
+    change what the customer is billed."""
+
+    __tablename__ = "space_allocations"
+    __table_args__ = (
+        CheckConstraint("share_percent > 0 AND share_percent <= 100", name="share_range"),
+        CheckConstraint(
+            "effective_to IS NULL OR effective_to >= effective_from", name="dates_in_order"
+        ),
+        Index("ix_space_allocations_space_from", "space_id", "effective_from"),
+    )
+
+    space_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("spaces.id", ondelete="CASCADE"), nullable=False
+    )
+    participant_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("company_profiles.id", ondelete="RESTRICT"), nullable=False
+    )
+    share_percent: Mapped[Decimal] = mapped_column(Numeric(5, 2), nullable=False)
+    effective_from: Mapped[date] = mapped_column(Date, nullable=False)
+    effective_to: Mapped[date | None] = mapped_column(Date)
+    created_by: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("app_users.id", ondelete="SET NULL")
     )

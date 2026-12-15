@@ -57,6 +57,11 @@ class InvoiceUpdate(UpdateSchema):
     required_fields: ClassVar[frozenset[str]] = frozenset({"invoice_date", "currency"})
 
     contract_id: uuid.UUID | None = None
+    issuer_profile_id: uuid.UUID | None = Field(
+        default=None,
+        description="The company to issue it (14 Dec 2026): one allowed for its property. "
+        "Null: the space's default issuer, else the property's company.",
+    )
     invoice_date: date | None = None
     due_date: date | None = None
     period_start: date | None = None
@@ -124,6 +129,23 @@ class InvoiceRead(ReadSchema):
     issue_problems: list[str] = Field(
         default_factory=list,
         description="One draft only (not in lists): what stops it from being issued.",
+    )
+    property_id: uuid.UUID | None = Field(
+        default=None, description="The property of its contract or booking."
+    )
+    issuer_id: uuid.UUID | None = Field(
+        default=None, description="The issuing company (chosen, default, or as issued)."
+    )
+    issuer_name: str | None = None
+    email_status: Literal["NOT_SENT", "SENT", "FAILED"] = "NOT_SENT"
+    email_recipient: str | None = Field(default=None, description="Masked.")
+    email_sent_at: datetime | None = None
+    email_error: str | None = None
+    email_attempts: int = 0
+    allocations: list["InvoiceAllocationRead"] = Field(
+        default_factory=list,
+        description="Internal shares of the taxable amount (issued invoices only). Never "
+        "invoiced; the customer owes the invoice total only.",
     )
     emailed_to: str | None = Field(
         default=None,
@@ -310,3 +332,99 @@ class SpaceBookingRow(ReadSchema):
 class InvoiceEmailResult(ReadSchema):
     emailed_to: str | None = Field(description="The tenant's address, masked; none if not sent.")
     problem: str | None = Field(description="Why it was not sent.")
+
+
+class InvoiceAllocationRead(ReadSchema):
+    participant_id: uuid.UUID
+    participant_name: str
+    share_percent: Decimal
+    base_amount: Decimal
+    amount: Decimal
+
+
+InvoiceRead.model_rebuild()
+
+
+class CleanupRow(ReadSchema):
+    id: uuid.UUID
+    reference: str
+    invoice_number: str | None
+    status: InvoiceStatus
+    issuer: str | None
+    tenant: str
+    property: str | None
+    space: str | None
+    contract: str | None
+    purpose: str | None
+    total: Decimal
+    invoice_date: date
+    period_start: date | None
+    period_end: date | None
+    paid: Decimal
+    reasons: list[str] = Field(description="Why a draft may be unwanted; empty when none found.")
+    can_delete: bool = Field(description="Only a draft made by hand.")
+    action: Literal["delete", "cancel", "keep", "cancel or credit note"]
+
+
+class CleanupPreview(ReadSchema):
+    """A dry run: nothing is changed."""
+
+    total: int
+    by_status: dict[str, int]
+    draft_amount: Decimal = Field(description="The drafts' totals, added up.")
+    tenants: int
+    properties: int
+    months: list[str] = Field(description="Billing months covered, YYYY-MM.")
+    with_payments: int
+    rows: list[CleanupRow]
+
+
+class DeleteDraft(InputSchema):
+    confirm: str = Field(min_length=1, max_length=40, description="The draft's reference.")
+
+
+class LedgerRow(ReadSchema):
+    """One invoice, classified for company and property account navigation."""
+
+    invoice_id: uuid.UUID
+    reference: str
+    invoice_number: str | None
+    status: InvoiceStatus
+    payment_state: str | None
+    company_id: uuid.UUID | None = Field(description="The issuing company.")
+    company: str | None
+    property_id: uuid.UUID | None
+    property: str | None
+    space: str | None
+    tenant_id: uuid.UUID
+    customer: str
+    customer_type: Literal["COMPANY", "INDIVIDUAL"] | None
+    contract_id: uuid.UUID | None
+    contract: str | None
+    purpose: str | None
+    invoice_date: date
+    period_start: date | None
+    period_end: date | None
+    financial_year: str = Field(description="April to March, e.g. 2026-27.")
+    month: str = Field(description="Billing month, YYYY-MM, from the period start.")
+    total: Decimal
+    paid: Decimal
+    outstanding: Decimal
+
+
+class BillingRow(ReadSchema):
+    """One contract's month: expected charges against what was billed, issued and paid."""
+
+    contract_id: uuid.UUID
+    contract: str
+    tenant_id: uuid.UUID
+    tenant: str
+    property: str
+    space: str | None
+    expected_rent: Decimal
+    expected_maintenance: Decimal
+    billed: Decimal = Field(description="Drafts and issued invoices for the month, not cancelled.")
+    drafts: int
+    issued: Decimal
+    paid: Decimal = Field(description="Verified payments on its issued invoices.")
+    outstanding: Decimal

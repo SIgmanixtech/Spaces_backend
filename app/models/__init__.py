@@ -14,7 +14,7 @@ from app.models.amenity import Amenity, PropertyAmenity
 from app.models.asset import Asset
 from app.models.booking import Booking
 from app.models.building import Building, Floor
-from app.models.company import CompanyProfile
+from app.models.company import CompanyProfile, PropertyIssuer, PropertyOwner, SpaceAllocation
 from app.models.crm import (
     Lead,
     LeadContact,
@@ -28,6 +28,7 @@ from app.models.crm import (
 from app.models.file import StoredFile
 from app.models.invoice import (
     Invoice,
+    InvoiceAllocation,
     InvoiceLine,
     InvoiceSeries,
     Payment,
@@ -45,7 +46,7 @@ from app.models.reimbursement import (
     ReimbursementTerm,
 )
 from app.models.space import Space
-from app.models.tenant import Tenant, TenantOccupancy
+from app.models.tenant import Tenant, TenantDocument, TenantOccupancy
 from app.models.user import AppUser
 
 __all__ = [
@@ -59,6 +60,10 @@ __all__ = [
     "Asset",
     "BillingProfile",
     "CompanyProfile",
+    "InvoiceAllocation",
+    "PropertyIssuer",
+    "PropertyOwner",
+    "SpaceAllocation",
     "ContractDocument",
     "ContractAddendum",
     "ContractSignedCopy",
@@ -93,6 +98,7 @@ __all__ = [
     "Space",
     "StoredFile",
     "Tenant",
+    "TenantDocument",
     "TenantOccupancy",
 ]
 

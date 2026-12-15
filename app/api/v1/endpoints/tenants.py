@@ -191,6 +191,8 @@ def check_tenant_duplicates(
         company_name=body.company_name,
         exclude_tenant_id=body.exclude_tenant_id,
         include_leads=False,
+        pan=body.pan,
+        gstin=body.gstin,
     )
 
 

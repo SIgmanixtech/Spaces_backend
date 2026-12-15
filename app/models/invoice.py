@@ -67,6 +67,9 @@ class Invoice(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         ),
         CheckConstraint("(status = 'DRAFT') = (issued_at IS NULL)", name="issued_unless_draft"),
         CheckConstraint(
+            "email_status IN ('NOT_SENT', 'SENT', 'FAILED')", name="email_status_valid"
+        ),
+        CheckConstraint(
             "(status = 'CANCELLED') = (cancelled_at IS NOT NULL AND cancel_reason IS NOT NULL)",
             name="cancellation_recorded",
         ),
@@ -139,6 +142,17 @@ class Invoice(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     )
     cancelled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     cancel_reason: Mapped[str | None] = mapped_column(Text)
+    # The company chosen to issue it (14 Dec 2026): otherwise the space's default issuer,
+    # otherwise the property's company. Kept with the issued details once issued.
+    issuer_profile_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("company_profiles.id", ondelete="RESTRICT"), index=True
+    )
+    # Email to the tenant, only when an admin sends it: NOT_SENT, SENT or FAILED.
+    email_status: Mapped[str] = mapped_column(String(10), nullable=False, server_default="NOT_SENT")
+    email_recipient: Mapped[str | None] = mapped_column(String(320))
+    email_sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    email_error: Mapped[str | None] = mapped_column(String(500))
+    email_attempts: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
     created_by: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("app_users.id", ondelete="SET NULL")
     )
@@ -317,3 +331,28 @@ class PaymentAllocation(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         ForeignKey("app_users.id", ondelete="SET NULL")
     )
     remove_reason: Mapped[str | None] = mapped_column(Text)
+
+
+class InvoiceAllocation(UUIDPrimaryKeyMixin, TimestampMixin, Base):
+    """A participant's internal share of an issued invoice's space amount (14 Dec 2026):
+    taken from the space's allocation rules on the first day billed, never an invoice and
+    never owed by the customer. The shares of one invoice add up to its taxable amount."""
+
+    __tablename__ = "invoice_allocations"
+    __table_args__ = (
+        UniqueConstraint("invoice_id", "participant_id", name="uq_invoice_allocations_share"),
+        CheckConstraint("share_percent > 0 AND share_percent <= 100", name="share_range"),
+        CheckConstraint("amount >= 0", name="amount_not_negative"),
+    )
+
+    invoice_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("invoices.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    space_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("spaces.id", ondelete="SET NULL"))
+    participant_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("company_profiles.id", ondelete="RESTRICT"), nullable=False
+    )
+    participant_name: Mapped[str] = mapped_column(String(200), nullable=False)
+    share_percent: Mapped[Decimal] = mapped_column(Numeric(5, 2), nullable=False)
+    base_amount: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False)
+    amount: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False)

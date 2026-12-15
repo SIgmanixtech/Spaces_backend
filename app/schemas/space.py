@@ -116,6 +116,9 @@ class SpaceRead(ReadSchema):
     code: str | None
     space_type: SpaceType
     capacity: int | None
+    default_issuer_id: uuid.UUID | None = Field(
+        default=None, description="The company that invoices it unless an invoice names another."
+    )
     area_sqft: float | None
     is_rentable: bool
     price_amount: float | None

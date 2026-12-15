@@ -299,7 +299,7 @@ class DuplicateMatch(ReadSchema):
     phone: str | None
     status: str = Field(description="The lead's stage, or the tenant's status.")
     archived: bool
-    matched_on: list[Literal["email", "phone", "company"]]
+    matched_on: list[Literal["email", "phone", "company", "pan", "gstin"]]
 
 
 class OwnerRead(ReadSchema):

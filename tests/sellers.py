@@ -42,11 +42,20 @@ def images(response) -> list[bytes]:  # noqa: ANN001
     return [image.image.convert("RGB").tobytes()[:3] for page in pages for image in page.images]
 
 
-def sign(api: TestClient, profile: dict, shade: int = 0) -> dict:
+def verify(api: TestClient, profile: dict) -> dict:
+    """Mark its details checked: only a verified profile issues invoices (14 Dec 2026)."""
+    path = f"{ADMIN}/company-profiles/{profile['id']}/verification"
+    response = api.post(path, json={"verified": True})
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def sign(api: TestClient, profile: dict, shade: int = 0, verified: bool = True) -> dict:
+    """Its signature image and, unless asked not to, verified: ready to issue invoices."""
     path = f"{ADMIN}/company-profiles/{profile['id']}/signature"
     response = api.put(path, files={"signature": ("signature.png", png(shade))})
     assert response.status_code == 200, response.text
-    return response.json()
+    return verify(api, response.json()) if verified else response.json()
 
 
 def signed_seller(api: TestClient, property_id: str, **over: object) -> dict:

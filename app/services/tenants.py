@@ -65,6 +65,11 @@ class TenantService(CrudService[Tenant]):
         "notes": "notes",
         # Legal details: named, never their values (Phase 4A).
         "registered_address": "registered address",
+        "entity_type": "company or person",
+        "father_name": "father's name",
+        "billing_address": "billing address",
+        "emergency_contact": "emergency contact",
+        "verification_status": "verification",
         "signatory_name": "signatory name",
         "signatory_designation": "signatory designation",
         "signatory_address": "signatory address",
@@ -73,8 +78,15 @@ class TenantService(CrudService[Tenant]):
         "cin": "CIN",
     }
 
+    def create(self, values: dict[str, Any]) -> Tenant:
+        if values.get("verification_status") is None:  # not given: not checked yet
+            values = {**values, "verification_status": "UNVERIFIED"}
+        return super().create(values)
+
     def update(self, record_id: uuid.UUID, values: dict[str, Any]) -> Tenant:
         """As before, and the history entry names the fields that changed (not values)."""
+        if "verification_status" in values and values["verification_status"] is None:
+            values = {k: v for k, v in values.items() if k != "verification_status"}
         record = self.get(record_id)
         self._changes = [
             self.FIELD_NAMES.get(key, key)

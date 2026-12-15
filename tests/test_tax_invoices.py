@@ -36,7 +36,7 @@ from app.services.invoice_tax import (
 )
 from app.services.occupancy import business_today
 from app.storage import LocalStorage
-from tests.sellers import images, png, sign, storage  # noqa: F401  (storage is a fixture)
+from tests.sellers import images, png, sign, storage, verify  # noqa: F401  (storage is a fixture)
 from tests.test_automatic_invoices import BANK, contract, invoices, issue, pdf_text, run
 from tests.test_client_access import new_tenant
 from tests.test_client_api import hub, priya, ravi  # noqa: F401  (fixtures)
@@ -57,8 +57,8 @@ def seller(
     """Signed unless asked: no invoice is issued without the seller's signature."""
     email = {"email": "seller@example.com"}
     made = profile_for(api, hub["property"]["id"], **{**BANK, **SAC, **email, **over})
-    if signed:
-        made = sign(api, made)
+    if signed:  # verified too, when it has what verifying needs
+        made = sign(api, made, verified=bool(made["registered_address"] and made["pan"]))
     if start is not None:
         number(api, made, start)
     return made
@@ -341,6 +341,7 @@ def test_nothing_missing_is_filled_in(api: TestClient, hub: dict, storage: Local
     path = f"company-profiles/{profile['id']}"
     assert number(api, profile, 65, 400)["detail"].startswith("Add the GSTIN first")
     patch(api, path, gstin=GSTIN, registered_address="1 Seller Road", lease_sac_code="997212")
+    verify(api, profile)  # it has an address now
     # The app never guesses where the numbers had got to.
     assert f"next invoice number for {YEAR}" in refused(api, lease)
     shown = number(api, profile, 65)["invoice_numbers"]
@@ -478,6 +479,7 @@ def test_the_signature_and_details_stay_as_issued(
     assert wrong.status_code == 400
     added = api.put(f"{path}/signature", files={"signature": ("a.png", png(10))})
     assert added.status_code == 200 and added.json()["has_signature"] is True
+    verify(api, profile)
     assert "signature_path" not in added.json()
     assert api.get(f"{path}/signature").json()["url"]
     for method, end in (("GET", "signature"), ("PUT", "next-invoice-number")):

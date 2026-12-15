@@ -39,7 +39,7 @@ from app.models.enums import (
     InvoiceStatus,
     ReimbursementStatus,
 )
-from app.models.invoice import Invoice, InvoiceLine
+from app.models.invoice import Invoice, InvoiceAllocation, InvoiceLine
 from app.models.property import Property
 from app.models.reimbursement import ReimbursementExpense, ReimbursementExpenseType
 from app.models.space import Space
@@ -51,6 +51,7 @@ from app.schemas.invoice import (
     BalanceRead,
     CategoryTotal,
     DepositRow,
+    InvoiceAllocationRead,
     InvoiceLineRead,
     InvoiceRead,
     LineSuggestion,
@@ -60,6 +61,7 @@ from app.schemas.invoice import (
 from app.services.accounts import AccountService
 from app.services.base import commit, flush, log_activity
 from app.services.contracts import ContractService, group_members
+from app.services.email import mask
 from app.services.invoice_drafts import (
     LEASE,
     MAINTENANCE,
@@ -68,7 +70,13 @@ from app.services.invoice_drafts import (
     last_maintenance,
     release_expenses,
 )
-from app.services.invoice_pdf import invoice_details, invoice_pdf, seller_signature
+from app.services.invoice_pdf import (
+    invoice_details,
+    invoice_pdf,
+    invoice_place,
+    resolve_issuer,
+    seller_signature,
+)
 from app.services.invoice_tax import (
     check_invoice_gst,
     contract_gst,
@@ -78,6 +86,7 @@ from app.services.invoice_tax import (
     issue_problems,
     take_number,
 )
+from app.services.issuers import allocate, allocation_problems, issuer_problems, permitted_ids
 from app.services.occupancy import business_today
 from app.services.payments import (
     PaymentService,
@@ -211,10 +220,17 @@ class InvoiceService:
                 .where(Account.id.in_({i.account_id for i in invoices}))
             ).all()
         )
-        contracts = dict(
+        contract_rows = self.session.execute(
+            select(
+                TenantOccupancy.id, TenantOccupancy.reference, TenantOccupancy.property_id
+            ).where(TenantOccupancy.id.in_({i.contract_id for i in invoices if i.contract_id}))
+        ).all()
+        contracts = {r[0]: r[1] for r in contract_rows}
+        places = {r[0]: r[2] for r in contract_rows}
+        places |= dict(
             self.session.execute(
-                select(TenantOccupancy.id, TenantOccupancy.reference).where(
-                    TenantOccupancy.id.in_({i.contract_id for i in invoices if i.contract_id})
+                select(Booking.id, Booking.property_id).where(
+                    Booking.id.in_({i.booking_id for i in invoices if i.booking_id})
                 )
             ).all()
         )
@@ -225,9 +241,17 @@ class InvoiceService:
                 )
             ).all()
         )
+        shares: dict[uuid.UUID, list[InvoiceAllocation]] = defaultdict(list)
+        for row in self.session.scalars(
+            select(InvoiceAllocation)
+            .where(InvoiceAllocation.invoice_id.in_(ids))
+            .order_by(InvoiceAllocation.participant_name)
+        ):
+            shares[row.invoice_id].append(row)
         out = []
         for i in invoices:
             total = totals[i.id]
+            issuer = self._issuer_of(i)
             parts = invoice_totals(
                 [line.amount for line in lines[i.id]], i.gst_treatment, i.gst_rate
             )
@@ -281,9 +305,35 @@ class InvoiceService:
                     cancel_reason=i.cancel_reason,
                     created_at=i.created_at,
                     updated_at=i.updated_at,
+                    property_id=places.get(i.contract_id or i.booking_id),  # type: ignore[arg-type]
+                    issuer_id=issuer[0],
+                    issuer_name=issuer[1],
+                    email_status=i.email_status,  # type: ignore[arg-type]
+                    email_recipient=mask(i.email_recipient) if i.email_recipient else None,
+                    email_sent_at=i.email_sent_at,
+                    email_error=i.email_error,
+                    email_attempts=i.email_attempts,
+                    allocations=[
+                        InvoiceAllocationRead(
+                            participant_id=a.participant_id,
+                            participant_name=a.participant_name,
+                            share_percent=a.share_percent,
+                            base_amount=a.base_amount,
+                            amount=a.amount,
+                        )
+                        for a in shares[i.id]
+                    ],
                 )
             )
         return out
+
+    def _issuer_of(self, invoice: Invoice) -> tuple[uuid.UUID | None, str | None]:
+        """As issued (kept on the invoice), or who would issue a draft now."""
+        if invoice.issued_details:
+            name = (invoice.issued_details.get("seller") or {}).get("legal_name")
+            return invoice.issuer_profile_id, name
+        seller = resolve_issuer(self.session, invoice)
+        return (seller.id, seller.legal_name) if seller else (None, None)
 
     # --- invoices ---------------------------------------------------------------------------
 
@@ -347,6 +397,11 @@ class InvoiceService:
                 out.append(NO_SELLER_TO_ISSUE)
         elif seller_signature(self.session, invoice) is None:
             out.append(NO_SIGNATURE)
+        # 14 Dec 2026: a verified issuer allowed for the property, and allocations that can
+        # be shared out.
+        property_id, _ = invoice_place(self.session, invoice)
+        out += issuer_problems(self.session, resolve_issuer(self.session, invoice), property_id)
+        out += allocation_problems(self.session, invoice)
         return out
 
     def pdf(
@@ -395,6 +450,13 @@ class InvoiceService:
         if "contract_id" in values:
             self._contract_of(tenant, values["contract_id"])
         changed = [k for k, v in values.items() if getattr(invoice, k) != v]
+        if values.get("issuer_profile_id") is not None:
+            chosen = values["issuer_profile_id"]
+            property_id, _ = invoice_place(self.session, invoice)
+            if property_id is None:
+                raise BadRequestError("Choose the contract first: it says which property this is.")
+            if chosen not in permitted_ids(self.session, property_id):
+                raise ConflictError("That company is not allowed to invoice for this property.")
         for key in changed:
             setattr(invoice, key, values[key])
         if invoice.due_date and invoice.due_date < invoice.invoice_date:
@@ -623,6 +685,17 @@ class InvoiceService:
         invoice.issued_by = self.actor.id
         invoice.issued_details = details
         invoice.seller_signature_path = signature
+        invoice.issuer_profile_id = resolve_issuer(self.session, invoice).id  # type: ignore[union-attr]
+        parts = invoice_totals(
+            list(
+                self.session.scalars(
+                    select(InvoiceLine.amount).where(InvoiceLine.invoice_id == invoice.id)
+                )
+            ),
+            invoice.gst_treatment,
+            invoice.gst_rate,
+        )
+        allocate(self.session, invoice, parts.taxable)
         self._log(
             "invoices",
             "issued",

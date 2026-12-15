@@ -114,6 +114,11 @@ class Space(UUIDPrimaryKeyMixin, TimestampMixin, ArchivableMixin, Base):
     code: Mapped[str | None] = mapped_column(String(50))
     space_type: Mapped[str] = mapped_column(String(32), nullable=False)
     capacity: Mapped[int | None] = mapped_column(Integer)
+    # The company that invoices this space unless an invoice names another (14 Dec 2026).
+    # One of its property's permitted issuers.
+    default_issuer_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("company_profiles.id", ondelete="SET NULL")
+    )
     area_sqft: Mapped[Decimal | None] = mapped_column(Numeric(12, 2))
     is_rentable: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("true"))
     price_amount: Mapped[Decimal | None] = mapped_column(Numeric(12, 2))

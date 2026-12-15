@@ -47,6 +47,16 @@ class TenantLegal(InputSchema):
     personal_pan: str | None = Field(
         default=None, pattern=PAN_PATTERN, description="The member's own PAN, never the company's"
     )
+    # 14 Dec 2026: a person or a company, and details the tenant forms ask for.
+    entity_type: Literal["COMPANY", "INDIVIDUAL"] | None = None
+    father_name: str | None = Field(default=None, max_length=200)
+    billing_address: str | None = Field(
+        default=None, max_length=500, description="Where invoices go, if not the registered one."
+    )
+    emergency_contact: str | None = Field(default=None, max_length=200)
+    verification_status: Literal["UNVERIFIED", "VERIFIED"] | None = Field(
+        default=None, description="Whether the identity details were checked."
+    )
 
     @field_validator(*LEGAL_FIELDS, mode="before")
     @classmethod
@@ -118,6 +128,11 @@ class TenantRead(ReadSchema):
     pan: str | None = None
     cin: str | None = None
     personal_pan: str | None = None
+    entity_type: Literal["COMPANY", "INDIVIDUAL"] | None = None
+    father_name: str | None = None
+    billing_address: str | None = None
+    emergency_contact: str | None = None
+    verification_status: Literal["UNVERIFIED", "VERIFIED"] = "UNVERIFIED"
     has_signature: bool = Field(
         default=False, description="A signature image is on file (an asset, not a signing)."
     )
@@ -200,6 +215,8 @@ class TenantDuplicateCheck(InputSchema):
     email: str | None = Field(default=None, max_length=320)
     phone: str | None = Field(default=None, max_length=32)
     company_name: str | None = Field(default=None, max_length=200)
+    pan: str | None = Field(default=None, max_length=10, description="Company or personal PAN.")
+    gstin: str | None = Field(default=None, max_length=15)
     exclude_tenant_id: uuid.UUID | None = Field(
         default=None, description="The tenant being edited, so it does not match itself."
     )

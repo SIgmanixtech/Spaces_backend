@@ -1,11 +1,12 @@
 """Each invoice emailed to its tenant, with its PDF (owner request of 5 Dec 2026).
 
-Sent once the invoice is issued (INVOICE_EMAILS_ENABLED), and again whenever an admin
-asks. Only an issued invoice is sent; a draft or cancelled one never is. The email goes to
-the tenant's email address, replies go to the seller's email on the invoice. Sending runs
-after the invoice is saved, so a failure never undoes the issue: it is recorded in the
-invoice's history (with the address masked) for the admin to send again. The wording uses
-only what is on the invoice; nothing is worked out here.
+Sent only when an admin asks (14 Dec 2026: issuing no longer sends it), and again on a
+retry. Only an issued invoice is sent; a draft or cancelled one never is. The email goes
+to the tenant's email address, replies go to the issuer's email on the invoice. The
+invoice keeps its email status (sent, failed), the address, when, the error and how many
+attempts; each is also in its history with the address masked. Two clicks in a row send
+once: the invoice row is locked while sending, and a send within two minutes of a
+successful one is refused. The wording uses only what is on the invoice.
 """
 
 from __future__ import annotations
@@ -13,7 +14,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -36,6 +37,9 @@ class EmailOutcome:
     problem: str | None
 
 
+RESEND_AFTER = timedelta(minutes=2)
+
+
 def _money(currency: str, amount: object) -> str:
     return f"{'₹' if currency == 'INR' else currency + ' '}{float(str(amount)):,.2f}"
 
@@ -51,9 +55,16 @@ def email_invoice(
     from app.services.invoices import InvoiceService
 
     service = InvoiceService(session, actor)
-    invoice = session.get(Invoice, invoice_id)
+    invoice = session.scalar(select(Invoice).where(Invoice.id == invoice_id).with_for_update())
     if invoice is None or invoice.status != InvoiceStatus.ISSUED:
         raise ConflictError("Only an issued invoice is emailed.")
+    if (
+        invoice.email_status == "SENT"
+        and invoice.email_sent_at is not None
+        and datetime.now(UTC) - invoice.email_sent_at < RESEND_AFTER
+    ):
+        raise ConflictError("It was emailed a moment ago. Wait a little before sending it again.")
+    invoice.email_attempts += 1
     read = service.get(invoice_id)
     tenant = session.scalar(
         select(Tenant)
@@ -90,6 +101,7 @@ def email_invoice(
     address = (tenant.email or "").strip() if tenant else ""
     if not address:
         problem = "The tenant has no email address. Add one on the tenant, then send again."
+        invoice.email_status, invoice.email_error = "FAILED", problem
         record("email_skipped", "not emailed: the tenant has no email address.")
         return EmailOutcome(None, problem)
     details = invoice_details(session, invoice) or {}
@@ -112,15 +124,16 @@ def email_invoice(
             to=address,
             subject=f"Invoice {name} from {seller_name}",
             text="\n".join(lines),
-            idempotency_key=(
-                f"invoice-{invoice.id}-"
-                + (f"again-{datetime.now(UTC):%Y%m%d%H%M%S}" if again else "issued")
-            ),
+            idempotency_key=f"invoice-{invoice.id}-attempt-{invoice.email_attempts}",
             attachments=(Attachment(f"{filename}.pdf", pdf),),
             reply_to=seller.get("email") or None,
         )
     except (EmailError, ConflictError) as exc:
+        invoice.email_status, invoice.email_recipient = "FAILED", address
+        invoice.email_error = str(exc)[:500]
         record("email_failed", f"not emailed to {mask(address)}: {exc}"[:400])
         return EmailOutcome(None, str(exc))
+    invoice.email_status, invoice.email_recipient = "SENT", address
+    invoice.email_sent_at, invoice.email_error = datetime.now(UTC), None
     record("emailed", f"emailed to the tenant at {mask(address)} (Resend {sent_id[:12]}).")
     return EmailOutcome(mask(address), None)

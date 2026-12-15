@@ -475,6 +475,66 @@ def test_0036_adds_the_closed_notifications_table_and_drops_it_cleanly(
     dispose_engine()
 
 
+def test_0037_keeps_each_property_issuer_and_verifies_only_profiles_in_use(
+    migrations: Config,
+) -> None:
+    command.downgrade(migrations, "0036")
+    dispose_engine()
+    with get_engine().begin() as connection:
+        used, unused = (
+            connection.execute(
+                text("INSERT INTO company_profiles (legal_name) VALUES (:n) RETURNING id"),
+                {"n": name},
+            ).scalar_one()
+            for name in ("Used Co", "Unused Co")
+        )
+        prop = connection.execute(
+            text(
+                "INSERT INTO properties (name, property_type, category, address, city, state,"
+                " postal_code, company_profile_id) VALUES ('P', 'COMMERCIAL', 'OFFICE', 'a',"
+                " 'Hyderabad', 'Telangana', '500001', :c) RETURNING id"
+            ),
+            {"c": used},
+        ).scalar_one()
+    command.upgrade(migrations, "0037")
+    dispose_engine()
+    with get_engine().begin() as connection:
+        issuers = (
+            connection.execute(
+                text("SELECT company_profile_id FROM property_issuers WHERE property_id = :p"),
+                {"p": prop},
+            )
+            .scalars()
+            .all()
+        )
+        assert issuers == [used]
+        status = dict(
+            connection.execute(text("SELECT id, verification_status FROM company_profiles"))
+            .tuples()
+            .all()
+        )
+        assert (status[used], status[unused]) == ("VERIFIED", "UNVERIFIED")
+        connection.execute(
+            text(
+                "INSERT INTO property_owners (id, property_id, company_profile_id, share_percent)"
+                " VALUES (gen_random_uuid(), :p, :c, 100)"
+            ),
+            {"p": prop, "c": unused},
+        )
+    with pytest.raises(RuntimeError, match="1 owners"):
+        command.downgrade(migrations, "0036")
+    dispose_engine()
+    with get_engine().begin() as connection:
+        connection.execute(text("DELETE FROM property_owners"))
+        connection.execute(text("DELETE FROM properties"))
+        connection.execute(text("DELETE FROM company_profiles"))
+    command.downgrade(migrations, "0036")
+    dispose_engine()
+    assert current_revision() == "0036"
+    command.upgrade(migrations, "head")
+    dispose_engine()
+
+
 def test_every_table_is_closed_to_the_data_api(migrations: Config) -> None:
     """When this fails for a new table, its migration has to add
     ALTER TABLE ... ENABLE ROW LEVEL SECURITY. Never add a policy just to pass it."""
@@ -2015,3 +2075,47 @@ def test_0021_downgrade_refuses_to_discard_invoices(migrations: Config) -> None:
     command.downgrade(migrations, "0020")
     dispose_engine()
     assert current_revision() == "0020"
+
+
+def test_0038_adds_the_document_register_with_row_security_and_keeps_its_entries(
+    migrations: Config,
+) -> None:
+    command.downgrade(migrations, "0037")
+    dispose_engine()
+    command.upgrade(migrations, "0038")
+    dispose_engine()
+    with get_engine().begin() as connection:
+        closed = connection.execute(
+            text(
+                "SELECT relrowsecurity FROM pg_class"
+                " WHERE oid = 'public.tenant_documents'::regclass"
+            )
+        ).scalar()
+        assert closed is True
+        tenant = connection.execute(
+            text("INSERT INTO tenants (name) VALUES ('Doc T') RETURNING id")
+        ).scalar_one()
+        connection.execute(
+            text(
+                "INSERT INTO tenant_documents (id, tenant_id, document_type)"
+                " VALUES (gen_random_uuid(), :t, 'PAN_CARD')"
+            ),
+            {"t": tenant},
+        )
+        # A full identity number cannot be stored: the column holds four characters.
+        with pytest.raises(Exception, match="too long"), connection.begin_nested():
+            connection.execute(
+                text(
+                    "INSERT INTO tenant_documents (id, tenant_id, document_type, number_last4)"
+                    " VALUES (gen_random_uuid(), :t, 'AADHAAR', '123456789012')"
+                ),
+                {"t": tenant},
+            )
+    with pytest.raises(RuntimeError, match="1 tenant document"):
+        command.downgrade(migrations, "0037")
+    dispose_engine()
+    with get_engine().begin() as connection:
+        connection.execute(text("DELETE FROM tenant_documents"))
+        connection.execute(text("DELETE FROM tenants"))
+    command.upgrade(migrations, "head")
+    dispose_engine()

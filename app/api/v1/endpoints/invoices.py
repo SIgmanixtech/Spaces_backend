@@ -4,13 +4,13 @@ lines and of verified payments, and GST at the rate on the invoice. Deposits and
 are never invoiced or paid here."""
 
 import uuid
+from typing import Annotated
 
-from fastapi import APIRouter, Response, UploadFile
+from fastapi import APIRouter, Query, Response, UploadFile
 
 from app.api.dependencies import CurrentAdmin, DbSession, ListParams
 from app.api.responses import NOT_FOUND, PROTECTED, _error
 from app.api.v1.endpoints.files import Storage, StorageFactory
-from app.core.config import get_settings
 from app.core.errors import ConflictError
 from app.models.enums import InvoiceStatus, PaymentStatus
 from app.schemas.agreement import LinkRead
@@ -19,12 +19,16 @@ from app.schemas.invoice import (
     AccountPaymentCreate,
     Allocate,
     BalanceRead,
+    BillingRow,
+    CleanupPreview,
+    DeleteDraft,
     DepositRow,
     InvoiceCreate,
     InvoiceEmailResult,
     InvoiceLines,
     InvoiceRead,
     InvoiceUpdate,
+    LedgerRow,
     LineSuggestion,
     MonthlyDraftsResult,
     PaymentCreate,
@@ -32,7 +36,9 @@ from app.schemas.invoice import (
     Reason,
     SpaceBookingRow,
 )
+from app.services.account_ledger import billing_month, ledger
 from app.services.email import configured as email_configured
+from app.services.invoice_cleanup import InvoiceCleanup
 from app.services.invoice_drafts import MonthlyDrafts
 from app.services.invoice_emails import email_invoice
 from app.services.invoices import InvoiceService
@@ -107,6 +113,74 @@ def invoice_pdf(
 
 
 @router.get(
+    "/account-ledger",
+    response_model=list[LedgerRow],
+    summary="Invoices by company, property, customer, financial year and month",
+)
+def account_ledger(
+    admin: CurrentAdmin,
+    session: DbSession,
+    company_id: uuid.UUID | None = None,
+    property_id: uuid.UUID | None = None,
+    tenant_id: uuid.UUID | None = None,
+    financial_year: str | None = None,
+    month: str | None = None,
+) -> list[LedgerRow]:
+    """Read from the invoices: a month with no invoice never appears."""
+    return [
+        LedgerRow.model_validate(r)
+        for r in ledger(
+            session,
+            admin,
+            company_id=company_id,
+            property_id=property_id,
+            tenant_id=tenant_id,
+            fy=financial_year,
+            month=month,
+        )
+    ]
+
+
+@router.get(
+    "/billing-month",
+    response_model=list[BillingRow],
+    summary="Expected charges against billed, issued and paid, per contract, for a month",
+)
+def billing_month_view(
+    admin: CurrentAdmin,
+    session: DbSession,
+    month: Annotated[str, Query(pattern=r"^[0-9]{4}-(0[1-9]|1[0-2])$")],
+    property_id: uuid.UUID | None = None,
+) -> list[BillingRow]:
+    """Read only: opening a month never makes or issues an invoice."""
+    return [BillingRow.model_validate(r) for r in billing_month(session, admin, month, property_id)]
+
+
+@router.get(
+    "/invoices/cleanup-preview",
+    response_model=CleanupPreview,
+    summary="Every invoice, and which drafts may be unwanted (a dry run)",
+)
+def invoice_cleanup_preview(admin: CurrentAdmin, session: DbSession) -> CleanupPreview:
+    """Nothing changes. Only a draft made by hand can be deleted; an automatic draft is
+    cancelled with a reason; an issued invoice is cancelled, never deleted."""
+    return CleanupPreview.model_validate(InvoiceCleanup(session, admin).preview())
+
+
+@router.post(
+    "/invoices/{invoice_id}/delete",
+    status_code=204,
+    responses={**NOT_FOUND, **STEP},
+    summary="Delete a draft made by hand (type its reference to confirm)",
+)
+def delete_draft_invoice(
+    admin: CurrentAdmin, session: DbSession, invoice_id: uuid.UUID, body: DeleteDraft
+) -> Response:
+    InvoiceCleanup(session, admin).delete_draft(invoice_id, body.confirm)
+    return Response(status_code=204)
+
+
+@router.get(
     "/invoices/{invoice_id}", response_model=InvoiceRead, responses=NOT_FOUND, summary="An invoice"
 )
 def get_invoice(admin: CurrentAdmin, session: DbSession, invoice_id: uuid.UUID) -> InvoiceRead:
@@ -160,17 +234,9 @@ def suggestions(
     responses={**NOT_FOUND, **STEP},
     summary="Issue a draft invoice",
 )
-def issue_invoice(
-    admin: CurrentAdmin, session: DbSession, storage: StorageFactory, invoice_id: uuid.UUID
-) -> InvoiceRead:
-    """With INVOICE_EMAILS_ENABLED, it is then emailed to the tenant with its PDF; a failed
-    email never undoes the issue (see emailed_to and email_problem)."""
-    issued = InvoiceService(session, admin).issue(invoice_id)
-    settings = get_settings()
-    if settings.invoice_emails_enabled and email_configured():
-        outcome = email_invoice(session, admin, invoice_id, storage)
-        issued.emailed_to, issued.email_problem = outcome.sent_to, outcome.problem
-    return issued
+def issue_invoice(admin: CurrentAdmin, session: DbSession, invoice_id: uuid.UUID) -> InvoiceRead:
+    """Never emails it (14 Dec 2026): an admin sends it with /email."""
+    return InvoiceService(session, admin).issue(invoice_id)
 
 
 @router.post(

@@ -11,7 +11,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.core.errors import BadRequestError, NotFoundError
+from app.core.errors import BadRequestError, ConflictError, NotFoundError
 from app.models.company import CompanyProfile
 from app.models.property import Property
 from app.models.user import AppUser
@@ -47,6 +47,8 @@ FIELD_NAMES = {
     "upi_id": "UPI ID",
     "lease_sac_code": "lease SAC code",
     "maintenance_sac_code": "maintenance SAC code",
+    "entity_type": "company or person",
+    "brand_names": "brand names",
 }
 
 
@@ -88,6 +90,9 @@ class CompanyProfileService:
                 **{k: getattr(p, k) for k in (*FIELD_NAMES, "id", "created_at", "updated_at")},
                 properties=owned[p.id],
                 has_signature=p.signature_path is not None,
+                verification_status=p.verification_status,
+                verified_at=p.verified_at,
+                verification_note=p.verification_note,
                 invoice_numbers=self._numbers(p),
             )
             for p in profiles
@@ -105,7 +110,36 @@ class CompanyProfileService:
     def get(self, profile_id: uuid.UUID) -> CompanyProfileRead:
         return self._reads([self._get(profile_id)])[0]
 
+    def _no_duplicate(self, values: dict[str, Any], own: uuid.UUID | None) -> None:
+        """One profile per legal entity (14 Dec 2026): the same GSTIN, legal name or brand
+        name on another profile is refused. A brand is added to the entity's own profile."""
+        others = [p for p in self.session.scalars(select(CompanyProfile)) if p.id != own]
+        key = lambda v: " ".join(str(v).lower().split())  # noqa: E731
+        gstin = values.get("gstin")
+        names = {key(values["legal_name"])} if values.get("legal_name") else set()
+        names |= {key(b) for b in values.get("brand_names") or []}
+        for other in others:
+            theirs = {key(other.legal_name)} | {key(b) for b in other.brand_names or []}
+            if gstin and other.gstin == gstin:
+                raise ConflictError(
+                    f'GSTIN {gstin} is already on "{other.legal_name}". One profile per '
+                    "registration: add a brand name to that profile instead."
+                )
+            clash = names & theirs
+            if clash:
+                raise ConflictError(
+                    f'"{sorted(clash)[0]}" is already "{other.legal_name}" or one of its '
+                    "brand names. Use that profile instead of a new one."
+                )
+
     def create(self, values: dict[str, Any]) -> CompanyProfileRead:
+        values = {
+            k: v
+            for k, v in values.items()
+            if v is not None or k not in ("entity_type", "brand_names")
+        }
+        values["brand_names"] = [b.strip() for b in values.get("brand_names") or [] if b.strip()]
+        self._no_duplicate(values, None)
         profile = CompanyProfile(**values, created_by=self.actor.id, updated_by=self.actor.id)
         self.session.add(profile)
         flush(self.session)
@@ -115,6 +149,18 @@ class CompanyProfileService:
 
     def update(self, profile_id: uuid.UUID, values: dict[str, Any]) -> CompanyProfileRead:
         profile = self._get(profile_id)
+        if "brand_names" in values:
+            values["brand_names"] = [b.strip() for b in values["brand_names"] or [] if b.strip()]
+        if values.get("entity_type") is None:
+            values.pop("entity_type", None)
+        self._no_duplicate(
+            {
+                "gstin": values.get("gstin", profile.gstin),
+                "legal_name": values.get("legal_name", profile.legal_name),
+                "brand_names": values.get("brand_names", profile.brand_names),
+            },
+            profile.id,
+        )
         changed = [k for k, v in values.items() if getattr(profile, k) != v]
         for key in changed:
             setattr(profile, key, values[key])

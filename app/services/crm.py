@@ -878,20 +878,60 @@ class CrmService:
         exclude_lead_id: uuid.UUID | None = None,
         exclude_tenant_id: uuid.UUID | None = None,
         include_leads: bool = True,
+        pan: str | None = None,
+        gstin: str | None = None,
     ) -> list[DuplicateMatch]:
         """Possible duplicates among leads and tenants. Read-only; nothing is changed.
-        The tenant form passes include_leads=False and the tenant being edited."""
+        The tenant form passes include_leads=False and the tenant being edited. A PAN or
+        GSTIN also matches tenants with the same one (14 Dec 2026)."""
         keys = {
             "email": email_key(contact_email),
             "phone": phone_key(contact_phone),
             "company": company_key(company_name),
         }
-        return self.match_many(
+        found = self.match_many(
             [keys],
             exclude_lead_id=exclude_lead_id,
             exclude_tenant_id=exclude_tenant_id,
             include_leads=include_leads,
         )[0]
+        pan = (pan or "").strip().upper() or None
+        gstin = (gstin or "").strip().upper() or None
+        if not (pan or gstin):
+            return found
+        by_id = {(m.kind, m.id): m for m in found}
+        conditions = []
+        if pan:
+            conditions += [Tenant.pan == pan, Tenant.personal_pan == pan]
+        if gstin:
+            conditions.append(Tenant.gstin == gstin)
+        query = select(Tenant).where(or_(*conditions))
+        if exclude_tenant_id is not None:
+            query = query.where(Tenant.id != exclude_tenant_id)
+        for tenant in self.session.scalars(query.order_by(Tenant.created_at.desc())):
+            on = [k for k, ok in (
+                ("pan", bool(pan) and pan in (tenant.pan, tenant.personal_pan)),
+                ("gstin", bool(gstin) and tenant.gstin == gstin),
+            ) if ok]  # fmt: skip
+            match = by_id.get(("TENANT", tenant.id))
+            if match is not None:
+                match.matched_on = [*match.matched_on, *on]  # type: ignore[list-item]
+                continue
+            found.append(
+                DuplicateMatch(
+                    kind="TENANT",
+                    id=tenant.id,
+                    reference=None,
+                    name=tenant.name,
+                    company_name=tenant.company_name,
+                    email=tenant.email,
+                    phone=tenant.phone,
+                    status=tenant.status,
+                    archived=tenant.archived_at is not None,
+                    matched_on=on,  # type: ignore[arg-type]
+                )
+            )
+        return found
 
     def match_many(
         self,
