@@ -5,7 +5,7 @@ from datetime import date, datetime
 from decimal import Decimal
 from typing import ClassVar, Literal, Self
 
-from pydantic import EmailStr, Field, model_validator
+from pydantic import EmailStr, Field, field_validator, model_validator
 
 from app.models.enums import (
     BillingPeriod,
@@ -25,6 +25,13 @@ _Money = Field(default=None, ge=0, max_digits=12, decimal_places=2)
 _Area = Field(default=None, gt=0, max_digits=10, decimal_places=2)
 _Phone = Field(default=None, min_length=5, max_length=32)
 _Name = Field(default=None, min_length=1, max_length=200)
+
+
+def _not_website(source: LeadSource | None) -> LeadSource | None:
+    """WEBSITE leads come only from the public enquiry form; staff cannot set it."""
+    if source == LeadSource.WEBSITE:
+        raise ValueError("WEBSITE is set only by the website enquiry form.")
+    return source
 
 
 class _LeadDetails(InputSchema):
@@ -50,6 +57,8 @@ class LeadCreate(_LeadDetails):
         "the change is recorded in the lead's history.",
     )
 
+    _source = field_validator("source")(_not_website)
+
     @model_validator(mode="after")
     def _checks(self) -> Self:
         if not (self.company_name or self.contact_name):
@@ -67,6 +76,7 @@ class LeadUpdate(UpdateSchema):
     required_fields: ClassVar[frozenset[str]] = frozenset({"currency", "source"})
 
     source: LeadSource | None = None
+    _source = field_validator("source")(_not_website)
 
     company_name: str | None = _Name
     contact_name: str | None = _Name

@@ -1,5 +1,12 @@
 """ORM models. Import every model module here so Alembic autogenerate sees it."""
 
+from app.models.access import (
+    AccessCredential,
+    AccessDevice,
+    AccessEvent,
+    PropertyMemberInfo,
+    TenantMember,
+)
 from app.models.account import Account
 from app.models.activity import ActivityLog
 from app.models.agreement import (
@@ -50,6 +57,11 @@ from app.models.tenant import Tenant, TenantDocument, TenantOccupancy
 from app.models.user import AppUser
 
 __all__ = [
+    "AccessCredential",
+    "AccessDevice",
+    "AccessEvent",
+    "PropertyMemberInfo",
+    "TenantMember",
     "BookingDocument",
     "PaymentHold",
     "ActivityLog",

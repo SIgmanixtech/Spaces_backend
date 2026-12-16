@@ -29,6 +29,7 @@ from app.schemas.client import (
 )
 from app.schemas.common import Page
 from app.schemas.search import SearchRequest, SearchResponse
+from app.services.access import qr_available
 from app.services.amenities import AmenityService
 from app.services.catalogue import CatalogueService
 from app.services.search import SpaceSearch, customer_context
@@ -45,8 +46,8 @@ BAD_RANGE = {400: _error("The times are missing a time zone, out of order or too
 @router.get("/capabilities", response_model=Capabilities, summary="What the client app can use")
 def capabilities() -> Capabilities:
     """Features the backend offers customers. Invoices are read-only (issued invoices,
-    payment history and agreed deposits). Online payment and QR access are not implemented,
-    and the client app shows them as unavailable."""
+    payment history and agreed deposits). Online payment is off until a gateway is approved;
+    QR access needs the signing key in production."""
     return Capabilities(
         customer_registration=True,
         password_recovery=True,
@@ -54,7 +55,7 @@ def capabilities() -> Capabilities:
         contracts=True,
         invoices=True,
         online_payments=get_settings().online_payments_enabled,
-        qr_access=False,
+        qr_access=qr_available(),
     )
 
 

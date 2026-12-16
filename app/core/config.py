@@ -89,6 +89,11 @@ class Settings(BaseSettings):
     # gateway is chosen and approved: without one a hold could never be paid.
     online_payments_enabled: bool = False
 
+    # Signs the short-lived QR access codes (16 Dec 2026). At least 32 characters. Without
+    # it, production offers no QR access; elsewhere a random key per process is used, so
+    # codes stop working when the server restarts. Never logged or returned.
+    access_signing_key: SecretStr | None = None
+
     # Make monthly invoice DRAFTS for active contracts automatically: when the app starts,
     # then every few hours (1 Dec 2026). Off unless set, so no environment starts by
     # surprise. Admins can always make them from Accounts > Invoices. Never issues one.

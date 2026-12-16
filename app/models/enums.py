@@ -372,6 +372,8 @@ class LeadSource(StrEnum):
     OTHER = "OTHER"
     # A long-term rental request a customer sent from the client app (12 Nov 2026).
     CLIENT_APP = "CLIENT_APP"
+    # An enquiry from the public website form (16 Dec 2026, migration 0040).
+    WEBSITE = "WEBSITE"
 
 
 class LeadStage(StrEnum):
@@ -524,3 +526,51 @@ class NotificationKind(StrEnum):
     CONTRACT_ENDING = "CONTRACT_ENDING"  # an active contract ends within 60 days
     HOLD_ENDING = "HOLD_ENDING"  # a pending contract's hold ends within a day
     INVOICE_EMAIL_FAILED = "INVOICE_EMAIL_FAILED"  # an invoice could not be emailed
+
+
+# --- member access (16 Dec 2026, migration 0040) -------------------------------------------
+
+
+class MemberStatus(StrEnum):
+    """A tenant member's standing. A suspended member gets no passes and no workspace info."""
+
+    ACTIVE = "ACTIVE"
+    SUSPENDED = "SUSPENDED"
+
+
+class CredentialStatus(StrEnum):
+    """Stored state of an access pass. Upcoming, active and expired are read from the
+    booking or contract dates; only revocation is stored."""
+
+    ACTIVE = "ACTIVE"
+    REVOKED = "REVOKED"
+
+
+class AccessDeviceKind(StrEnum):
+    """What a device guards. ENTRANCE and COMMON open for any valid pass at the property;
+    SPACE only for a pass whose space is that space, inside it or contains it; PARKING
+    only for a pass with parking."""
+
+    ENTRANCE = "ENTRANCE"
+    COMMON = "COMMON"
+    SPACE = "SPACE"
+    PARKING = "PARKING"
+
+
+class AccessDeviceStatus(StrEnum):
+    ACTIVE = "ACTIVE"
+    DISABLED = "DISABLED"
+
+
+class AccessDeviceAdapter(StrEnum):
+    """How the backend talks to the device. SIMULATOR is for testing; BIOMAX is the BioMax
+    N-MULTIBIO500, whose protocol is not yet verified (no hardware operation is sent)."""
+
+    SIMULATOR = "SIMULATOR"
+    BIOMAX = "BIOMAX"
+    GATEWAY = "GATEWAY"
+
+
+class AccessResult(StrEnum):
+    GRANTED = "GRANTED"
+    DENIED = "DENIED"

@@ -2180,3 +2180,62 @@ def test_0039_records_historical_invoices_and_keeps_existing_ones_as_app(
     dispose_engine()
     command.upgrade(migrations, "head")
     dispose_engine()
+
+
+def test_0040_adds_member_access_tables_with_rls_and_an_append_only_log(
+    migrations: Config,
+) -> None:
+    command.downgrade(migrations, "0039")
+    dispose_engine()
+    command.upgrade(migrations, "0040")
+    dispose_engine()
+    tables = (
+        "tenant_members",
+        "property_member_info",
+        "access_credentials",
+        "access_devices",
+        "access_events",
+    )
+    with get_engine().begin() as connection:
+        secured = connection.execute(
+            text("SELECT relname FROM pg_class WHERE relrowsecurity AND relname = ANY(:t)"),
+            {"t": list(tables)},
+        ).scalars()
+        assert set(secured) == set(tables)
+        connection.execute(
+            text(
+                "INSERT INTO access_events (id, result, reason) "
+                "VALUES (gen_random_uuid(), 'DENIED', 'INVALID_CODE')"
+            )
+        )
+        with pytest.raises(Exception, match="append-only"), connection.begin_nested():
+            connection.execute(text("UPDATE access_events SET reason = 'OK'"))
+        with pytest.raises(Exception, match="append-only"), connection.begin_nested():
+            connection.execute(text("DELETE FROM access_events"))
+        # A pass names exactly one booking or contract.
+        with pytest.raises(Exception, match="one_entitlement"), connection.begin_nested():
+            connection.execute(
+                text(
+                    "INSERT INTO access_credentials (id, user_id, property_id) VALUES "
+                    "(gen_random_uuid(), gen_random_uuid(), gen_random_uuid())"
+                )
+            )
+        connection.execute(
+            text(
+                "INSERT INTO leads (id, source, contact_name) "
+                "VALUES (gen_random_uuid(), 'WEBSITE', 'Visitor')"
+            )
+        )
+    with pytest.raises(RuntimeError, match="Website leads"):
+        command.downgrade(migrations, "0039")
+    dispose_engine()
+    with get_engine().begin() as connection:
+        connection.execute(text("DELETE FROM leads"))
+    command.downgrade(migrations, "0039")  # drops the log with its trigger
+    dispose_engine()
+    with get_engine().begin() as connection:
+        assert not connection.execute(
+            text("SELECT to_regclass('access_events') IS NOT NULL")
+        ).scalar()
+    command.upgrade(migrations, "head")
+    dispose_engine()
