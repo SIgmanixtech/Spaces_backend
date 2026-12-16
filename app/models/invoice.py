@@ -85,6 +85,14 @@ class Invoice(UUIDPrimaryKeyMixin, TimestampMixin, Base):
             "(invoice_number IS NULL) = (number_gstin IS NULL)", name="number_with_gstin"
         ),
         CheckConstraint("invoice_number IS NULL OR status <> 'DRAFT'", name="number_once_issued"),
+        CheckConstraint("origin IN ('APP', 'HISTORICAL')", name="origin_valid"),
+        CheckConstraint(
+            "origin <> 'HISTORICAL' OR (status <> 'DRAFT' AND invoice_number IS NOT NULL"
+            " AND auto_key IS NULL AND booking_id IS NULL)",
+            name="historical_as_issued",
+        ),
+        # The billing month the Invoices page filters on (migration 0039).
+        Index("ix_invoices_billing_day", text("(COALESCE(period_start, invoice_date))")),
         # A seller's tax invoice number is never used twice, also once cancelled.
         UniqueConstraint("number_gstin", "invoice_number", name="uq_invoices_number"),
         # A booking has at most one invoice that is not cancelled (migration 0028).
@@ -118,7 +126,7 @@ class Invoice(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     # The contract and month an automatic monthly draft is for; unique even once cancelled.
     auto_key: Mapped[str | None] = mapped_column(String(80), unique=True)
     # The tax invoice number, given when it is issued, and the GSTIN whose series it is in.
-    invoice_number: Mapped[str | None] = mapped_column(String(16))
+    invoice_number: Mapped[str | None] = mapped_column(String(40))
     number_gstin: Mapped[str | None] = mapped_column(String(15))
     # Empty: no GST is worked out, as for every invoice before migration 0032.
     gst_treatment: Mapped[str | None] = mapped_column(String(16))
@@ -147,6 +155,13 @@ class Invoice(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     issuer_profile_id: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("company_profiles.id", ondelete="RESTRICT"), index=True
     )
+    # APP, or HISTORICAL: issued before this app and recorded with its original number
+    # (migration 0039). A historical invoice is never issued, numbered or emailed here.
+    origin: Mapped[str] = mapped_column(String(12), nullable=False, server_default="APP")
+    # What the source document says (declared payment status, file name, import batch).
+    source_details: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    # The original PDF of a historical invoice, in private storage.
+    source_file_path: Mapped[str | None] = mapped_column(String(500))
     # Email to the tenant, only when an admin sends it: NOT_SENT, SENT or FAILED.
     email_status: Mapped[str] = mapped_column(String(10), nullable=False, server_default="NOT_SENT")
     email_recipient: Mapped[str | None] = mapped_column(String(320))

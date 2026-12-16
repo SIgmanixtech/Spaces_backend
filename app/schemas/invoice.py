@@ -5,9 +5,9 @@ verified payments, and GST at the rate on the invoice."""
 import uuid
 from datetime import date, datetime
 from decimal import Decimal
-from typing import ClassVar, Literal, Self
+from typing import Any, ClassVar, Literal, Self
 
-from pydantic import Field, model_validator
+from pydantic import BaseModel, Field, model_validator
 
 from app.models.enums import (
     ChargeCategory,
@@ -187,6 +187,21 @@ class InvoiceRead(ReadSchema):
     issued_at: datetime | None
     cancelled_at: datetime | None
     cancel_reason: str | None
+    tax_amount: Decimal = Field(default=Decimal(0), description="CGST plus SGST.")
+    overdue: bool = Field(
+        default=False,
+        description="Issued, past its due date in India and not fully paid. Derived.",
+    )
+    overdue_days: int | None = None
+    origin: Literal["APP", "HISTORICAL"] = Field(
+        default="APP",
+        description="HISTORICAL: an invoice issued before this app, imported with its "
+        "original number; it is never issued, emailed or numbered here.",
+    )
+    source_details: dict[str, Any] | None = Field(
+        default=None, description="Historical invoices: what the source document says."
+    )
+    has_original_pdf: bool = False
     created_at: datetime
     updated_at: datetime
 
@@ -411,6 +426,85 @@ class LedgerRow(ReadSchema):
     total: Decimal
     paid: Decimal
     outstanding: Decimal
+    # Added 15 Dec 2026 for the property-first Invoices page; earlier fields unchanged.
+    origin: Literal["APP", "HISTORICAL"] = "APP"
+    property_name: str | None = None
+    tenant_name: str | None = None
+    space_id: uuid.UUID | None = None
+    space_name: str | None = None
+    issued_at: datetime | None = None
+    due_date: date | None = None
+    currency: str = "INR"
+    gst_treatment: str | None = None
+    gst_rate: Decimal | None = None
+    cgst: Decimal = Decimal(0)
+    sgst: Decimal = Decimal(0)
+    tax_amount: Decimal = Field(default=Decimal(0), description="CGST plus SGST.")
+    overdue: bool = False
+    overdue_days: int | None = None
+    overdue_amount: Decimal = Decimal(0)
+
+
+class LedgerTotals(BaseModel):
+    """Everything that matches, not only the page; cancelled invoices left out."""
+
+    count: int
+    taxable: Decimal
+    tax_amount: Decimal
+    total: Decimal
+    paid: Decimal
+    outstanding: Decimal
+    overdue_count: int
+    overdue_amount: Decimal
+
+
+class LedgerPage(BaseModel):
+    items: list[LedgerRow]
+    total: int
+    page: int
+    page_size: int
+    totals: LedgerTotals
+
+
+class Tally(BaseModel):
+    """Invoices that are not cancelled; outstanding and overdue on issued ones only."""
+
+    invoice_count: int
+    draft_count: int
+    total: Decimal
+    outstanding: Decimal
+    overdue_count: int
+    overdue_amount: Decimal
+    billing_status: Literal["NO_INVOICES", "OVERDUE", "PAYMENT_DUE", "DRAFTS", "SETTLED"]
+
+
+class PropertyInvoiceSummary(Tally):
+    property_id: uuid.UUID
+    code: str | None
+    name: str
+    status: str
+    location: str
+    tenant_count: int
+    active_contracts: int
+
+
+class TenantInvoiceSummary(Tally):
+    tenant_id: uuid.UUID
+    name: str
+    customer_type: Literal["COMPANY", "INDIVIDUAL"] | None
+    spaces: list[str]
+    contracts: list[str]
+    active_contracts: int
+
+
+class MonthTally(Tally):
+    month: str
+    label: str
+
+
+class YearTally(Tally):
+    financial_year: str
+    months: list[MonthTally]
 
 
 class BillingRow(ReadSchema):
@@ -433,3 +527,22 @@ class BillingRow(ReadSchema):
     issued: Decimal
     paid: Decimal = Field(description="Verified payments on its issued invoices.")
     outstanding: Decimal
+    # Added 15 Dec 2026: rent, maintenance and GST apart, overdue, the property.
+    property_id: uuid.UUID | None = None
+    billed_rent: Decimal = Field(default=Decimal(0), description="Rent invoices before GST.")
+    billed_maintenance: Decimal = Field(
+        default=Decimal(0), description="Maintenance invoices before GST."
+    )
+    billed_unclassified: Decimal = Field(
+        default=Decimal(0),
+        description="Before GST, invoices that charge both or neither: flagged, not guessed.",
+    )
+    rent_gst: Decimal = Decimal(0)
+    maintenance_gst: Decimal = Decimal(0)
+    total_gst: Decimal = Decimal(0)
+    rent_paid: Decimal = Decimal(0)
+    maintenance_paid: Decimal = Decimal(0)
+    invoice_count: int = 0
+    overdue_count: int = 0
+    overdue_amount: Decimal = Decimal(0)
+    unclassified: bool = False

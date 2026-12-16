@@ -11,12 +11,14 @@ from app.schemas.company import CompanyProfileRead, Verification
 from app.schemas.issuer import (
     AllocationBody,
     AllocationRead,
+    BillingReadiness,
     IssuerRead,
     IssuersBody,
     OwnerRead,
     OwnersBody,
     SpaceIssuerBody,
 )
+from app.services.billing_readiness import readiness
 from app.services.company_profiles import CompanyProfileService
 from app.services.issuers import IssuerService
 
@@ -161,3 +163,16 @@ def set_space_allocations(
         space_id, body.effective_from, [s.model_dump() for s in body.shares]
     )
     return space_allocations(admin, session, space_id)
+
+
+@router.get(
+    "/properties/{property_id}/billing-readiness",
+    response_model=BillingReadiness,
+    responses=NOT_FOUND,
+    summary="What the property still needs before its invoices can be issued",
+)
+def billing_readiness(
+    admin: CurrentAdmin, session: DbSession, property_id: uuid.UUID
+) -> BillingReadiness:
+    """Read only: nothing is verified, numbered or filled in."""
+    return BillingReadiness.model_validate(readiness(session, property_id))

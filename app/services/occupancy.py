@@ -35,8 +35,8 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import ColumnElement, and_, func, or_, select
-from sqlalchemy.orm import Session
+from sqlalchemy import ColumnElement, and_, exists, or_, select
+from sqlalchemy.orm import Session, aliased
 
 from app.core.config import get_settings
 from app.models.booking import Booking
@@ -73,6 +73,44 @@ def is_rentable_unit() -> ColumnElement[bool]:
     lists that use it are unchanged for existing data.
     """
     return and_(Space.is_rentable, Space.space_type != SpaceType.FLOOR)
+
+
+def counts_as_unit() -> ColumnElement[bool]:
+    """Spaces counted as units for occupancy (15 Dec 2026): every rentable unit, and a
+    whole floor that has none inside it (a floor let only as a whole, as at THE 27).
+
+    A floor that has portions or cabins is counted through them, never as well, so
+    nothing is counted twice. Listings still use ``is_rentable_unit``.
+    """
+    inner = aliased(Space)
+    return or_(
+        is_rentable_unit(),
+        and_(
+            Space.space_type == SpaceType.FLOOR,
+            Space.is_rentable,
+            Space.floor_id.is_not(None),
+            ~exists(
+                select(inner.id).where(
+                    inner.floor_id == Space.floor_id,
+                    inner.id != Space.id,
+                    inner.archived_at.is_(None),
+                    inner.is_rentable,
+                    inner.space_type != SpaceType.FLOOR,
+                )
+            ),
+        ),
+    )
+
+
+def taken_units(
+    session: Session, units: Sequence[uuid.UUID], held: set[uuid.UUID]
+) -> set[uuid.UUID]:
+    """The units held by a contract on themselves or on a space containing them (a
+    whole floor or a portion let as one)."""
+    if not units or not held:
+        return set()
+    parents = parent_map(session, units)
+    return {u for u in units if u in held or any(p in held for p in chain(parents, u))}
 
 
 def holds_inventory() -> ColumnElement[bool]:
@@ -118,13 +156,15 @@ def property_occupancy(
         else:
             occupied_spaces[property_id].add(space_id)
 
-    space_totals = dict(
-        session.execute(
-            select(Space.property_id, func.count())
-            .where(Space.property_id.in_(ids), Space.archived_at.is_(None), is_rentable_unit())
-            .group_by(Space.property_id)
-        ).all()
-    )
+    units: dict[uuid.UUID, list[uuid.UUID]] = defaultdict(list)
+    for space_id, property_id in session.execute(
+        select(Space.id, Space.property_id).where(
+            Space.property_id.in_(ids), Space.archived_at.is_(None), counts_as_unit()
+        )
+    ):
+        units[property_id].append(space_id)
+    held = set().union(*occupied_spaces.values()) if occupied_spaces else set()
+    taken = taken_units(session, [u for us in units.values() for u in us], held)
     reserved = set(
         session.scalars(
             select(Booking.property_id)
@@ -149,11 +189,11 @@ def property_occupancy(
         else:
             status = OccupancyStatus.VACANT
 
-        total = space_totals.get(prop.id, 0)
+        total = len(units.get(prop.id, []))
         if prop.id in whole_property:
             rate: float | None = 1.0
         elif total:
-            rate = round(min(len(occupied_spaces[prop.id]), total) / total, 4)
+            rate = round(sum(1 for u in units[prop.id] if u in taken) / total, 4)
         else:
             rate = None  # no spaces defined, so a rate would be meaningless
 

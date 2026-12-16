@@ -58,6 +58,8 @@ def email_invoice(
     invoice = session.scalar(select(Invoice).where(Invoice.id == invoice_id).with_for_update())
     if invoice is None or invoice.status != InvoiceStatus.ISSUED:
         raise ConflictError("Only an issued invoice is emailed.")
+    if invoice.origin == "HISTORICAL":
+        raise ConflictError("A historical invoice was issued before this app and is not emailed.")
     if (
         invoice.email_status == "SENT"
         and invoice.email_sent_at is not None

@@ -3,8 +3,9 @@
 import uuid
 from datetime import date
 from decimal import Decimal
+from typing import Literal
 
-from pydantic import Field
+from pydantic import BaseModel, Field
 
 from app.schemas.common import InputSchema, ReadSchema
 
@@ -64,3 +65,24 @@ class AllocationRead(ReadSchema):
     share_percent: Decimal
     effective_from: date
     effective_to: date | None
+
+
+class ReadinessCheck(BaseModel):
+    area: Literal["PROPERTY", "ISSUER", "SPACE", "CONTRACT", "TENANT"]
+    subject: str
+    item: str
+    ok: bool
+    blocking: bool = Field(description="True: invoices cannot be issued until it is fixed.")
+    detail: str
+    where: str = Field(description="Where an administrator fixes it.")
+
+
+class BillingReadiness(BaseModel):
+    """What a property still needs before its invoices can be issued. Read only."""
+
+    property_id: uuid.UUID
+    property: str
+    financial_year: str
+    ready: bool
+    blocking_count: int
+    checks: list[ReadinessCheck]

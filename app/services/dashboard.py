@@ -33,10 +33,11 @@ from app.schemas.dashboard import (
     PropertyAvailability,
     SpaceSummary,
 )
+from app.services.hierarchy import chain, parent_map
 from app.services.occupancy import (
     business_today,
+    counts_as_unit,
     holds_inventory,
-    is_rentable_unit,
     property_occupancy,
     space_statuses,
 )
@@ -49,7 +50,7 @@ def _live_spaces(session: Session) -> list[Space]:
         session.scalars(
             select(Space)
             .join(Property, Property.id == Space.property_id)
-            .where(Space.archived_at.is_(None), Property.archived_at.is_(None), is_rentable_unit())
+            .where(Space.archived_at.is_(None), Property.archived_at.is_(None), counts_as_unit())
         )
     )
 
@@ -107,7 +108,7 @@ def _occupancy_trend(session: Session, today: date) -> list[OccupancyTrendPoint]
             # Archived properties are left out, as in the summary's current counts.
             select(Space.id, Space.property_id, Space.created_at, Space.archived_at)
             .join(Property, Property.id == Space.property_id)
-            .where(is_rentable_unit(), Property.archived_at.is_(None))
+            .where(counts_as_unit(), Property.archived_at.is_(None))
         )
     ]
     occupancies = session.execute(
@@ -118,6 +119,10 @@ def _occupancy_trend(session: Session, today: date) -> list[OccupancyTrendPoint]
             TenantOccupancy.end_date,
         ).where(holds_inventory())
     ).all()
+
+    # A unit inside a floor or portion let as a whole is occupied with it.
+    parents = parent_map(session, [space_id for space_id, *_ in spaces])
+    above = {space_id: chain(parents, space_id) for space_id, *_ in spaces}
 
     points = []
     for day in _month_ends(today):
@@ -139,7 +144,9 @@ def _occupancy_trend(session: Session, today: date) -> list[OccupancyTrendPoint]
         occupied = sum(
             1
             for space_id, property_id in existing
-            if space_id in occupied_spaces or property_id in occupied_properties
+            if space_id in occupied_spaces
+            or property_id in occupied_properties
+            or any(p in occupied_spaces for p in above[space_id])
         )
         points.append(
             OccupancyTrendPoint(

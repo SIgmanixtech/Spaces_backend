@@ -4,7 +4,7 @@ lines and of verified payments, and GST at the rate on the invoice. Deposits and
 are never invoiced or paid here."""
 
 import uuid
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Query, Response, UploadFile
 
@@ -28,15 +28,27 @@ from app.schemas.invoice import (
     InvoiceLines,
     InvoiceRead,
     InvoiceUpdate,
+    LedgerPage,
     LedgerRow,
     LineSuggestion,
     MonthlyDraftsResult,
     PaymentCreate,
     PaymentRead,
+    PropertyInvoiceSummary,
     Reason,
     SpaceBookingRow,
+    TenantInvoiceSummary,
+    YearTally,
 )
-from app.services.account_ledger import billing_month, ledger
+from app.services.account_ledger import (
+    SORTS,
+    billing_month,
+    ledger,
+    ledger_page,
+    periods,
+    property_summaries,
+    tenant_summaries,
+)
 from app.services.email import configured as email_configured
 from app.services.invoice_cleanup import InvoiceCleanup
 from app.services.invoice_drafts import MonthlyDrafts
@@ -139,6 +151,84 @@ def account_ledger(
             month=month,
         )
     ]
+
+
+@router.get(
+    "/invoice-ledger",
+    response_model=LedgerPage,
+    summary="One page of invoices, filtered on the server, with the totals of all that match",
+)
+def invoice_ledger(
+    admin: CurrentAdmin,
+    session: DbSession,
+    property_id: uuid.UUID | None = None,
+    tenant_id: uuid.UUID | None = None,
+    contract_id: uuid.UUID | None = None,
+    financial_year: Annotated[str | None, Query(pattern=r"^[0-9]{4}-[0-9]{2}$")] = None,
+    month: Annotated[str | None, Query(pattern=r"^[0-9]{4}-(0[1-9]|1[0-2])$")] = None,
+    status: InvoiceStatus | None = None,
+    purpose: Literal["LEASE", "MAINTENANCE"] | None = None,
+    payment_state: Literal["UNPAID", "PARTLY_PAID", "PAID"] | None = None,
+    overdue: bool | None = None,
+    search: Annotated[str | None, Query(max_length=100)] = None,
+    sort: Annotated[str, Query(pattern="^(" + "|".join(SORTS) + ")$")] = "invoice_date",
+    descending: bool = True,
+    page: Annotated[int, Query(ge=1)] = 1,
+    page_size: Annotated[int, Query(ge=1, le=100)] = 25,
+) -> LedgerPage:
+    """Read only. Overdue: issued, past its due date in India and not fully paid."""
+    return LedgerPage.model_validate(
+        ledger_page(
+            session,
+            admin,
+            property_id=property_id,
+            tenant_id=tenant_id,
+            contract_id=contract_id,
+            fy=financial_year,
+            month=month,
+            status=status,
+            purpose=purpose,
+            payment_state=payment_state,
+            overdue=overdue,
+            search=search,
+            sort=sort,
+            descending=descending,
+            page=page,
+            page_size=page_size,
+        )
+    )
+
+
+@router.get(
+    "/invoice-navigator/properties",
+    response_model=list[PropertyInvoiceSummary],
+    summary="Invoices page, level 1: every property, with or without invoices",
+)
+def navigator_properties(admin: CurrentAdmin, session: DbSession) -> list[PropertyInvoiceSummary]:
+    return [PropertyInvoiceSummary.model_validate(r) for r in property_summaries(session)]
+
+
+@router.get(
+    "/invoice-navigator/properties/{property_id}/tenants",
+    response_model=list[TenantInvoiceSummary],
+    responses=NOT_FOUND,
+    summary="Invoices page, level 2: the tenants of a property, through contracts or invoices",
+)
+def navigator_tenants(
+    admin: CurrentAdmin, session: DbSession, property_id: uuid.UUID
+) -> list[TenantInvoiceSummary]:
+    return [TenantInvoiceSummary.model_validate(r) for r in tenant_summaries(session, property_id)]
+
+
+@router.get(
+    "/invoice-navigator/properties/{property_id}/tenants/{tenant_id}/periods",
+    response_model=list[YearTally],
+    summary="Invoices page, levels 3 and 4: financial years (April to March) and months",
+)
+def navigator_periods(
+    admin: CurrentAdmin, session: DbSession, property_id: uuid.UUID, tenant_id: uuid.UUID
+) -> list[YearTally]:
+    return [YearTally.model_validate(r) for r in periods(session, property_id, tenant_id)]
 
 
 @router.get(

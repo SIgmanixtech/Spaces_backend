@@ -204,6 +204,9 @@ class InvoiceService:
     def _reads(self, invoices: list[Invoice]) -> list[InvoiceRead]:
         if not invoices:
             return []
+        from app.services.account_ledger import overdue_days
+
+        today = business_today()
         ids = [i.id for i in invoices]
         totals, paid, waiting = self._sums(ids)
         lines: dict[uuid.UUID, list[InvoiceLine]] = defaultdict(list)
@@ -258,6 +261,8 @@ class InvoiceService:
             by_category: dict[str, Decimal] = defaultdict(lambda: ZERO)
             for line in lines[i.id]:
                 by_category[line.category] += line.amount
+            outstanding = (total - paid[i.id]) if i.status == InvoiceStatus.ISSUED else ZERO
+            late = overdue_days(i.status, i.due_date, outstanding, today)
             state = None
             if i.status == InvoiceStatus.ISSUED:
                 state = (
@@ -303,6 +308,12 @@ class InvoiceService:
                     issued_at=i.issued_at,
                     cancelled_at=i.cancelled_at,
                     cancel_reason=i.cancel_reason,
+                    tax_amount=parts.cgst + parts.sgst,
+                    overdue=late is not None,
+                    overdue_days=late,
+                    origin=i.origin,  # type: ignore[arg-type]
+                    source_details=i.source_details,
+                    has_original_pdf=bool(i.source_file_path),
                     created_at=i.created_at,
                     updated_at=i.updated_at,
                     property_id=places.get(i.contract_id or i.booking_id),  # type: ignore[arg-type]
@@ -410,6 +421,21 @@ class InvoiceService:
         """Any invoice as a PDF; a draft or cancelled one is marked as such. ``storage`` is
         needed only for an issued invoice with a signature, which is never left out."""
         invoice = self._invoice(invoice_id)
+        if invoice.origin == "HISTORICAL":
+            # Only the original document is ever shown: never a copy made up here.
+            if not invoice.source_file_path:
+                raise ConflictError(
+                    "This historical invoice has no copy of the original attached. Attach the "
+                    "original PDF to see it."
+                )
+            try:
+                if storage is None:
+                    raise StorageError("File storage is not configured.")
+                return invoice.invoice_number or invoice.reference, storage().get(
+                    invoice.source_file_path
+                )
+            except StorageError as exc:
+                raise ConflictError("The original PDF could not be read. Try again later.") from exc
         signature = None
         if invoice.seller_signature_path and invoice.status == InvoiceStatus.ISSUED:
             try:
@@ -714,6 +740,10 @@ class InvoiceService:
             raise BadRequestError("Give a reason.")
         if invoice.status == InvoiceStatus.CANCELLED:
             raise ConflictError(f"Invoice {invoice.reference} is already cancelled.")
+        if invoice.origin == "HISTORICAL":
+            raise ConflictError(
+                "A historical invoice is kept as it was issued and is not cancelled here."
+            )
         if live_allocations(self.session, invoice.id):
             raise ConflictError(
                 "Recorded or verified payments pay this invoice. Remove those allocations, or "

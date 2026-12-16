@@ -32,6 +32,7 @@ from app.api.v1.endpoints import (
     files,
     floors,
     health,
+    historical_invoices,
     invoices,
     issuers,
     layouts,
@@ -78,6 +79,7 @@ ADMIN_ROUTERS = (
     meta_leads.router,
     accounts.router,
     invoices.router,
+    historical_invoices.router,
     notifications.router,
     issuers.router,
 )

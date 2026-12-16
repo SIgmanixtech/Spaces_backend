@@ -2119,3 +2119,64 @@ def test_0038_adds_the_document_register_with_row_security_and_keeps_its_entries
         connection.execute(text("DELETE FROM tenants"))
     command.upgrade(migrations, "head")
     dispose_engine()
+
+
+def test_0039_records_historical_invoices_and_keeps_existing_ones_as_app(
+    migrations: Config,
+) -> None:
+    command.downgrade(migrations, "0038")
+    dispose_engine()
+    with get_engine().begin() as connection:
+        tenant = connection.execute(
+            text("INSERT INTO tenants (name) VALUES ('Old T') RETURNING id")
+        ).scalar_one()
+        account = connection.execute(
+            text(
+                "INSERT INTO accounts (id, tenant_id) VALUES (gen_random_uuid(), :t) RETURNING id"
+            ),
+            {"t": tenant},
+        ).scalar_one()
+        before = connection.execute(
+            text(
+                "INSERT INTO invoices (id, account_id, invoice_date) VALUES"
+                " (gen_random_uuid(), :a, CURRENT_DATE) RETURNING id"
+            ),
+            {"a": account},
+        ).scalar_one()
+    command.upgrade(migrations, "0039")
+    dispose_engine()
+    with get_engine().begin() as connection:
+        assert (
+            connection.execute(
+                text("SELECT origin FROM invoices WHERE id = :i"), {"i": before}
+            ).scalar()
+            == "APP"
+        )
+        # A historical invoice is always recorded as issued, with its number.
+        with pytest.raises(Exception, match="historical_as_issued"), connection.begin_nested():
+            connection.execute(
+                text(
+                    "INSERT INTO invoices (id, account_id, invoice_date, origin)"
+                    " VALUES (gen_random_uuid(), :a, CURRENT_DATE, 'HISTORICAL')"
+                ),
+                {"a": account},
+            )
+        connection.execute(
+            text(
+                "INSERT INTO invoices (id, account_id, invoice_date, origin, status, issued_at,"
+                " invoice_number, number_gstin) VALUES (gen_random_uuid(), :a, CURRENT_DATE,"
+                " 'HISTORICAL', 'ISSUED', now(), '26-27-PI5-104', '36AAACS1234F1Z5')"
+            ),
+            {"a": account},
+        )
+    with pytest.raises(RuntimeError, match="1 historical invoices"):
+        command.downgrade(migrations, "0038")
+    dispose_engine()
+    with get_engine().begin() as connection:
+        connection.execute(text("DELETE FROM invoices"))
+        connection.execute(text("DELETE FROM accounts"))
+        connection.execute(text("DELETE FROM tenants"))
+    command.downgrade(migrations, "0038")
+    dispose_engine()
+    command.upgrade(migrations, "head")
+    dispose_engine()
