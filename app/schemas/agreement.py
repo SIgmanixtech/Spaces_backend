@@ -90,6 +90,16 @@ class DocumentRead(ReadSchema):
     sent_at: datetime | None
     signed_at: datetime | None
     superseded_at: datetime | None
+    partially_signed_at: datetime | None = None
+    rejected_at: datetime | None = None
+    expires_at: datetime | None = Field(
+        default=None,
+        description="When this unsigned document stops being valid under the agreement "
+        "policy. Null: it does not expire, or no expiry period is set.",
+    )
+    expired: bool = Field(
+        default=False, description="Past expires_at and still unsigned. Read, not stored."
+    )
 
 
 class AgreementRead(ReadSchema):
@@ -182,6 +192,12 @@ class AdminDocumentRead(DocumentRead):
     )
     approved_by_name: str | None = None
     sent_by_name: str | None = None
+    signature_note: str | None = Field(
+        default=None, description="Partially signed: who has signed so far."
+    )
+    rejection_reason: str | None = None
+    partially_signed_by_name: str | None = None
+    rejected_by_name: str | None = None
     values: dict[str, object] = Field(
         default_factory=dict,
         description="Every value the document was made with (a snapshot; later record "
@@ -227,3 +243,20 @@ class ContractFieldsInput(InputSchema):
     values: dict[str, str | None] = Field(
         description="The template's own fields by key, and other_charges."
     )
+
+
+class AgreementPolicyRead(ReadSchema):
+    unsigned_expiry_days: int | None = Field(
+        description="Days an approved or sent agreement stays valid unsigned. Null: not "
+        "configured, so nothing expires."
+    )
+    configured: bool
+    updated_at: datetime | None = None
+
+
+class AgreementPolicyUpdate(InputSchema):
+    unsigned_expiry_days: int | None = Field(default=None, ge=1, le=365)
+
+
+class DocumentNote(InputSchema):
+    note: str = Field(min_length=1, max_length=2000)

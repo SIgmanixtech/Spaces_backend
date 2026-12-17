@@ -8,7 +8,7 @@ uploading the paper-signed copy (PDF). Customers' endpoints are unchanged.
 
 import json
 import uuid
-from datetime import date
+from datetime import UTC, date, datetime
 from typing import Annotated
 
 from fastapi import APIRouter, Form, UploadFile
@@ -19,7 +19,7 @@ from app.api.dependencies import CurrentAdmin, DbSession
 from app.api.responses import NOT_FOUND, PROTECTED, _error
 from app.api.v1.endpoints.files import Storage
 from app.core.errors import BadRequestError
-from app.models.agreement import ContractDocument, ContractTemplate
+from app.models.agreement import AgreementPolicy, ContractDocument, ContractTemplate
 from app.models.company import CompanyProfile
 from app.models.crm import Proposal
 from app.models.enums import (
@@ -36,11 +36,14 @@ from app.schemas.agreement import (
     AdminDocumentRead,
     AgreementDetails,
     AgreementField,
+    AgreementPolicyRead,
+    AgreementPolicyUpdate,
     AgreementRead,
     CompanySummary,
     ContractFieldsInput,
     CustomFieldsInput,
     CustomFieldValue,
+    DocumentNote,
     DocumentPreview,
     DocumentRead,
     FieldCatalogue,
@@ -58,6 +61,8 @@ from app.services.agreements import (
     MAX_TEMPLATE_BYTES,
     AgreementService,
     allowed_placeholders,
+    expiry_of,
+    is_expired,
     unknown_placeholders,
 )
 from app.services.base import require
@@ -83,8 +88,17 @@ LIFECYCLE = {
     DocumentStatus.GENERATED: "Generated - pending review",
     DocumentStatus.APPROVED: "Ready for signing",
     DocumentStatus.SENT_FOR_SIGNATURE: "Given for signing",
+    DocumentStatus.PARTIALLY_SIGNED: "Partially signed - awaiting the remaining signatures",
     DocumentStatus.SIGNED: "Signed - copy uploaded",
+    DocumentStatus.REJECTED: "Rejected - a new agreement is needed",
 }
+
+
+def with_expiry(read: DocumentRead, document: ContractDocument, days: int | None) -> DocumentRead:
+    """Fill the read-only expiry of an unsigned document from the agreement policy."""
+    read.expires_at = expiry_of(document, days)
+    read.expired = is_expired(document, days, datetime.now(UTC))
+    return read
 
 
 def admin_agreement_read(
@@ -97,7 +111,13 @@ def admin_agreement_read(
     template: ContractTemplate | None = plan["template"]
     documents = service.documents(contract.id)
     copies = service.current_copies({d.id for d in documents})
-    ids = {u for d in documents for u in (d.generated_by, d.approved_by, d.sent_by) if u}
+    days = service.policy().unsigned_expiry_days
+    ids = {
+        u
+        for d in documents
+        for u in (d.generated_by, d.approved_by, d.sent_by, d.partially_signed_by, d.rejected_by)
+        if u
+    }
     names = {
         u.id: u.full_name or u.email
         for u in service.session.scalars(select(AppUser).where(AppUser.id.in_(ids)))
@@ -105,6 +125,9 @@ def admin_agreement_read(
     docs = []
     for d in documents:
         read = AdminDocumentRead.model_validate(d)
+        with_expiry(read, d, days)
+        read.partially_signed_by_name = names.get(d.partially_signed_by)
+        read.rejected_by_name = names.get(d.rejected_by)
         read.generated_by_name = names.get(d.generated_by)
         read.approved_by_name = names.get(d.approved_by)
         read.sent_by_name = names.get(d.sent_by)
@@ -122,6 +145,8 @@ def admin_agreement_read(
         lifecycle = LIFECYCLE[DocumentStatus.SIGNED]
     elif current.status == DocumentStatus.SIGNED:
         lifecycle = "Signed (no copy uploaded)"
+    elif is_expired(current, days, datetime.now(UTC)):
+        lifecycle = f"Expired - unsigned after {days} days; generate a new agreement"
     else:
         lifecycle = LIFECYCLE[DocumentStatus(current.status)]
     entered = contract.contract_fields or {}
@@ -155,6 +180,7 @@ def agreement_read(
     """Customers call this with admin=False: their rules and response are unchanged."""
     plan = service.plan(contract, admin=admin)
     template = plan["template"]
+    days = service.policy().unsigned_expiry_days
     return AgreementRead(
         contract_id=contract.id,
         reference=contract.reference,
@@ -167,7 +193,10 @@ def agreement_read(
         missing=plan["missing"],
         problem=plan["problem"],
         can_generate=plan["can_generate"],
-        documents=[DocumentRead.model_validate(d) for d in service.documents(contract.id)],
+        documents=[
+            with_expiry(DocumentRead.model_validate(d), d, days)
+            for d in service.documents(contract.id)
+        ],
     )
 
 
@@ -462,6 +491,64 @@ def _advance(to: DocumentStatus, summary: str):  # type: ignore[no-untyped-def]
 
     endpoint.__doc__ = summary
     return endpoint
+
+
+@router.post(
+    "/contract-documents/{document_id}/partially-signed",
+    response_model=DocumentRead,
+    responses={**NOT_FOUND, **CONFLICT},
+    summary="Record that some parties have signed (not signed: the copy does that)",
+)
+def partially_signed(
+    admin: CurrentAdmin, session: DbSession, document_id: uuid.UUID, body: DocumentNote
+) -> DocumentRead:
+    return DocumentRead.model_validate(
+        AgreementService(session, admin).advance(
+            document_id, DocumentStatus.PARTIALLY_SIGNED, body.note
+        )
+    )
+
+
+@router.post(
+    "/contract-documents/{document_id}/reject",
+    response_model=DocumentRead,
+    responses={**NOT_FOUND, **CONFLICT},
+    summary="Record that the agreement was refused, with the reason",
+)
+def reject_document(
+    admin: CurrentAdmin, session: DbSession, document_id: uuid.UUID, body: DocumentNote
+) -> DocumentRead:
+    return DocumentRead.model_validate(
+        AgreementService(session, admin).advance(document_id, DocumentStatus.REJECTED, body.note)
+    )
+
+
+@router.get(
+    "/agreement-policy",
+    response_model=AgreementPolicyRead,
+    summary="How long an unsigned agreement stays valid",
+)
+def read_agreement_policy(admin: CurrentAdmin, session: DbSession) -> AgreementPolicyRead:
+    return _policy_read(AgreementService(session, admin).policy())
+
+
+@router.put(
+    "/agreement-policy",
+    response_model=AgreementPolicyRead,
+    summary="Set (or clear) the unsigned agreement expiry period",
+)
+def update_agreement_policy(
+    admin: CurrentAdmin, session: DbSession, body: AgreementPolicyUpdate
+) -> AgreementPolicyRead:
+    return _policy_read(AgreementService(session, admin).set_policy(body.unsigned_expiry_days))
+
+
+def _policy_read(policy: AgreementPolicy) -> AgreementPolicyRead:
+    return AgreementPolicyRead(
+        unsigned_expiry_days=policy.unsigned_expiry_days,
+        configured=policy.unsigned_expiry_days is not None,
+        updated_at=policy.updated_at,
+    )
 
 
 for _path, _to, _summary in (

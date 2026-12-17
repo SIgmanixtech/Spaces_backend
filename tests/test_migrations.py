@@ -2239,3 +2239,82 @@ def test_0040_adds_member_access_tables_with_rls_and_an_append_only_log(
         ).scalar()
     command.upgrade(migrations, "head")
     dispose_engine()
+
+
+def test_0041_adds_agreement_statuses_policies_and_exceptions(migrations: Config) -> None:
+    command.downgrade(migrations, "0040")
+    dispose_engine()
+    command.upgrade(migrations, "0041")
+    dispose_engine()
+    tables = ("agreement_policy", "billing_policies", "reconciliation_exceptions")
+    with get_engine().begin() as connection:
+        secured = connection.execute(
+            text("SELECT relname FROM pg_class WHERE relrowsecurity AND relname = ANY(:t)"),
+            {"t": list(tables)},
+        ).scalars()
+        assert set(secured) == set(tables)
+        # Nothing is configured or approved by the migration.
+        for table in tables:
+            assert connection.execute(text(f"SELECT count(*) FROM {table}")).scalar() == 0
+        with pytest.raises(Exception, match="single_row"), connection.begin_nested():
+            connection.execute(text("INSERT INTO agreement_policy (id) VALUES (2)"))
+        # A half-month policy needs its threshold; others have none.
+        with pytest.raises(Exception, match="threshold_for_half_month"), connection.begin_nested():
+            connection.execute(
+                text("INSERT INTO billing_policies (name, method) VALUES ('x', 'HALF_MONTH')")
+            )
+        with pytest.raises(Exception, match="approval_dated"), connection.begin_nested():
+            connection.execute(
+                text(
+                    "INSERT INTO billing_policies (name, method, status) "
+                    "VALUES ('y', 'CALENDAR_DAYS', 'APPROVED')"
+                )
+            )
+        code = connection.execute(
+            text(
+                "INSERT INTO reconciliation_exceptions (title, category) "
+                "VALUES ('t', 'OTHER') RETURNING code"
+            )
+        ).scalar()
+        assert code.startswith("EX-")
+        with pytest.raises(Exception, match="decision_recorded"), connection.begin_nested():
+            connection.execute(
+                text(
+                    "UPDATE reconciliation_exceptions SET status = 'RESOLVED', resolved_at = now()"
+                )
+            )
+        # A rejected document must carry its reason (keys are not checked here).
+        connection.execute(text("SET LOCAL session_replication_role = replica"))
+        values = (
+            "(gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), 1, 'SPACE_LEASE', "
+            "'{s}', 'b', 'p/' || gen_random_uuid(), 'f.docx', 1, '{h}', 'i' {extra})"
+        )
+        columns = (
+            "INSERT INTO contract_documents (id, contract_id, template_id, template_version, "
+            "contract_type, status, bucket, object_path, file_name, size_bytes, sha256, "
+            "input_hash{cols}) VALUES "
+        )
+        with pytest.raises(Exception, match="rejected_has_reason"), connection.begin_nested():
+            connection.execute(
+                text(columns.format(cols="") + values.format(s="REJECTED", h="0" * 64, extra=""))
+            )
+        connection.execute(
+            text(
+                columns.format(cols=", rejected_at, rejection_reason")
+                + values.format(s="REJECTED", h="0" * 64, extra=", now(), 'declined'")
+            )
+        )
+    with pytest.raises(RuntimeError, match="partially signed or rejected"):
+        command.downgrade(migrations, "0040")
+    dispose_engine()
+    with get_engine().begin() as connection:
+        connection.execute(text("DELETE FROM contract_documents"))
+        connection.execute(text("DELETE FROM reconciliation_exceptions"))
+    command.downgrade(migrations, "0040")
+    dispose_engine()
+    with get_engine().begin() as connection:
+        assert not connection.execute(
+            text("SELECT to_regclass('billing_policies') IS NOT NULL")
+        ).scalar()
+    command.upgrade(migrations, "head")
+    dispose_engine()

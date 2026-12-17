@@ -20,6 +20,8 @@ ContractStage = Literal[
     "GENERATED",
     "APPROVED",
     "SENT_FOR_SIGNATURE",
+    "PARTIALLY_SIGNED",
+    "REJECTED",
     "SIGNED",
     "ACTIVE",
     "EXPIRING",

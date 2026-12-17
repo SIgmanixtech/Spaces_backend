@@ -33,7 +33,7 @@ import re
 import uuid
 import zipfile
 from dataclasses import dataclass
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from typing import Any, NoReturn
 
@@ -42,6 +42,7 @@ from sqlalchemy.orm import Session
 
 from app.core.errors import BadRequestError, ConflictError, NotFoundError
 from app.models.agreement import (
+    AgreementPolicy,
     ContractDocument,
     ContractSignedCopy,
     ContractTemplate,
@@ -180,6 +181,7 @@ SPACE_ROW = {
     "space.rent": "Space row: monthly rent",
     "space.maintenance": "Space row: monthly maintenance",
     "space.deposit": "Space row: security deposit",
+    "space.billing": "Space row: billing frequency",
 }
 COMMON_PLACEHOLDERS = {
     **SPACE_ROW,
@@ -584,6 +586,61 @@ class TypeDecision:
     contract_type: ContractType | None
     source: str | None  # "contract" or "space"
     problem: str | None
+
+
+# Which statuses each step may start from (an explicit state machine; nothing else moves a
+# document). SIGNED is only set by uploading the signed copy; SUPERSEDED only by generating
+# a newer document.
+TRANSITIONS: dict[DocumentStatus, tuple[DocumentStatus, ...]] = {
+    DocumentStatus.APPROVED: (DocumentStatus.GENERATED,),
+    DocumentStatus.SENT_FOR_SIGNATURE: (DocumentStatus.APPROVED,),
+    DocumentStatus.PARTIALLY_SIGNED: (DocumentStatus.APPROVED, DocumentStatus.SENT_FOR_SIGNATURE),
+    DocumentStatus.REJECTED: (
+        DocumentStatus.APPROVED,
+        DocumentStatus.SENT_FOR_SIGNATURE,
+        DocumentStatus.PARTIALLY_SIGNED,
+    ),
+}
+NEEDS_NOTE = {
+    DocumentStatus.PARTIALLY_SIGNED: "Say who has signed so far.",
+    DocumentStatus.REJECTED: "Give the reason it was refused.",
+}
+# Unsigned documents that a newer generation replaces.
+REPLACEABLE = (
+    DocumentStatus.GENERATED,
+    DocumentStatus.APPROVED,
+    DocumentStatus.SENT_FOR_SIGNATURE,
+    DocumentStatus.PARTIALLY_SIGNED,
+)
+# Waiting for signatures: these can expire under the agreement policy.
+AWAITING_SIGNATURE = (
+    DocumentStatus.APPROVED,
+    DocumentStatus.SENT_FOR_SIGNATURE,
+    DocumentStatus.PARTIALLY_SIGNED,
+)
+
+
+def _status_words(status: str) -> str:
+    return status.lower().replace("_", " ")
+
+
+def _days(value: int | None) -> str:
+    return "not set" if value is None else f"{value} days"
+
+
+def expiry_of(document: ContractDocument, days: int | None) -> datetime | None:
+    """When an unsigned document stops being valid, counted from when it was given for
+    signing (or approved). None: it does not expire (signed, superseded, rejected, still
+    under review, or no policy set; nothing is assumed)."""
+    if days is None or document.status not in AWAITING_SIGNATURE:
+        return None
+    start = document.sent_at or document.approved_at
+    return start + timedelta(days=days) if start else None
+
+
+def is_expired(document: ContractDocument, days: int | None, now: datetime) -> bool:
+    end = expiry_of(document, days)
+    return end is not None and now >= end
 
 
 class AgreementService:
@@ -1007,7 +1064,10 @@ class AgreementService:
             ).encode()
         ).hexdigest()
         for document in documents:
-            if document.input_hash == input_hash and document.status != DocumentStatus.SUPERSEDED:
+            if document.input_hash == input_hash and document.status not in (
+                DocumentStatus.SUPERSEDED,
+                DocumentStatus.REJECTED,  # refused: the same details make a new document
+            ):
                 return document  # same inputs: the same document, nothing new is made
 
         number = self.session.scalar(select(agreement_reference_seq.next_value()))
@@ -1038,11 +1098,7 @@ class AgreementService:
         try:
             now = datetime.now(UTC)
             for older in documents:
-                if older.status in (
-                    DocumentStatus.GENERATED,
-                    DocumentStatus.APPROVED,
-                    DocumentStatus.SENT_FOR_SIGNATURE,
-                ):
+                if older.status in REPLACEABLE:
                     older.status = DocumentStatus.SUPERSEDED
                     older.superseded_at = now
             self.session.add(document)
@@ -1088,8 +1144,12 @@ class AgreementService:
             missing_details(missing)
         return plan["template"], values
 
-    def advance(self, document_id: uuid.UUID, to: DocumentStatus) -> ContractDocument:
-        """An administrator moves a document one step: approve, send, or record signing."""
+    def advance(
+        self, document_id: uuid.UUID, to: DocumentStatus, note: str | None = None
+    ) -> ContractDocument:
+        """An administrator moves a document one step (TRANSITIONS): approve, send, record a
+        partial signature (who has signed: ``note``) or a refusal (the reason: ``note``).
+        SIGNED is never set here: only the uploaded signed copy records it."""
         document = self._locked_document(document_id)
         if to == DocumentStatus.SIGNED:
             # Phase 4B: a signature is recorded only with its evidence.
@@ -1097,33 +1157,71 @@ class AgreementService:
                 "Upload the signed copy (PDF) to record the signature; it can no longer be "
                 "marked signed without it."
             )
-        allowed = {
-            DocumentStatus.APPROVED: DocumentStatus.GENERATED,
-            DocumentStatus.SENT_FOR_SIGNATURE: DocumentStatus.APPROVED,
-        }
-        if allowed.get(to) != document.status:
+        if document.status not in TRANSITIONS.get(to, ()):
             raise ConflictError(
-                f"A {document.status.lower().replace('_', ' ')} document cannot be marked "
-                f"{to.lower().replace('_', ' ')}."
+                f"A {_status_words(document.status)} document cannot be marked {_status_words(to)}."
             )
+        text_note = (note or "").strip() or None
+        if to in NEEDS_NOTE and text_note is None:
+            raise BadRequestError(NEEDS_NOTE[to])
+        if text_note is not None and len(text_note) > 2000:
+            raise BadRequestError("Keep the note under 2,000 characters.")
         now = datetime.now(UTC)
         document.status = to
         by = self.actor.id if self.actor else None
         if to == DocumentStatus.APPROVED:
             document.approved_at, document.approved_by = now, by
-        else:
+        elif to == DocumentStatus.SENT_FOR_SIGNATURE:
             document.sent_at, document.sent_by = now, by
+        elif to == DocumentStatus.PARTIALLY_SIGNED:
+            document.partially_signed_at, document.partially_signed_by = now, by
+            document.signature_note = text_note
+        else:  # REJECTED
+            document.rejected_at, document.rejected_by = now, by
+            document.rejection_reason = text_note
         contract = self.session.get(TenantOccupancy, document.contract_id)
+        detail = f" Note: {text_note}" if text_note else ""
         self._log(
             to.lower(),
             "contract_documents",
             document.id,
             contract.property_id if contract else None,
             f"Agreement {document.reference} ({document.file_name}) marked "
-            f"{to.lower().replace('_', ' ')}.",
+            f"{_status_words(to)}.{detail}",
         )
         commit(self.session)
         return document
+
+    # --- unsigned agreement expiry (migration 0041) -----------------------------------------
+
+    def policy(self) -> AgreementPolicy:
+        """The agreement policy; an unset one (no expiry) when none was saved yet."""
+        return self.session.get(AgreementPolicy, 1) or AgreementPolicy(
+            id=1, unsigned_expiry_days=None
+        )
+
+    def set_policy(self, unsigned_expiry_days: int | None) -> AgreementPolicy:
+        if unsigned_expiry_days is not None and not 1 <= unsigned_expiry_days <= 365:
+            raise BadRequestError("The expiry period is 1 to 365 days, or empty for none.")
+        policy = self.session.get(AgreementPolicy, 1, with_for_update=True)
+        if policy is None:
+            policy = AgreementPolicy(id=1)
+            self.session.add(policy)
+        before = policy.unsigned_expiry_days
+        policy.unsigned_expiry_days = unsigned_expiry_days
+        policy.updated_by = self.actor.id if self.actor else None
+        policy.updated_at = datetime.now(UTC)
+        flush(self.session)
+        self._log(
+            "updated",
+            "agreement_policy",
+            None,
+            None,
+            "Unsigned agreement expiry changed from "
+            f"{_days(before)} to {_days(unsigned_expiry_days)}.",
+        )
+        commit(self.session)
+        return policy
 
     def documents(self, contract_id: uuid.UUID) -> list[ContractDocument]:
         return self._documents(contract_id)
@@ -1146,7 +1244,12 @@ class AgreementService:
     def _in_signing(self, contract: TenantOccupancy) -> bool:
         """Approved or given for signing: only the property team may replace it now."""
         return bool(
-            self._statuses(contract) & {DocumentStatus.APPROVED, DocumentStatus.SENT_FOR_SIGNATURE}
+            self._statuses(contract)
+            & {
+                DocumentStatus.APPROVED,
+                DocumentStatus.SENT_FOR_SIGNATURE,
+                DocumentStatus.PARTIALLY_SIGNED,
+            }
         )
 
     def _lock_agreement(self, contract: TenantOccupancy) -> None:
@@ -1326,6 +1429,7 @@ class AgreementService:
         if current is None and document.status not in (
             DocumentStatus.APPROVED,
             DocumentStatus.SENT_FOR_SIGNATURE,
+            DocumentStatus.PARTIALLY_SIGNED,  # the last signatures arrive with the copy
             DocumentStatus.SIGNED,  # signed before copies were kept: add its evidence
         ):
             raise ConflictError(
@@ -1486,6 +1590,7 @@ class AgreementService:
                 "rent": amount(c.monthly_rent),
                 "maintenance": amount(c.maintenance_charge),
                 "deposit": amount(c.security_deposit),
+                "billing": FREQUENCY_LABEL[c.billing_frequency or "MONTHLY"],
             }
 
         own = [row(c) for c in group_members(self.session, contract)]
@@ -1694,7 +1799,7 @@ class AgreementService:
         self,
         action: str,
         entity_type: str,
-        entity_id: uuid.UUID,
+        entity_id: uuid.UUID | None,
         property_id: uuid.UUID | None,
         message: str,
     ) -> None:

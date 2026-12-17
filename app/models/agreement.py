@@ -11,9 +11,12 @@ approves it, which makes it ACTIVE; activating a newer version retires the older
 generated document keeps the template and version it came from, so retiring or replacing
 a template never rewrites an existing agreement.
 
-Documents move GENERATED -> APPROVED -> SENT_FOR_SIGNATURE -> SIGNED by explicit
-administrator actions; nothing is ever marked signed automatically. A newer generation
-for the same contract SUPERSEDES an unsigned one; a SIGNED document is never replaced.
+Documents move GENERATED -> APPROVED -> SENT_FOR_SIGNATURE (-> PARTIALLY_SIGNED) -> SIGNED
+by explicit administrator actions; nothing is ever marked signed automatically, and SIGNED
+needs the uploaded signed copy. A document given for signing may be REJECTED (with the
+reason). A newer generation for the same contract SUPERSEDES an unsigned one; a SIGNED or
+REJECTED document is never changed. EXPIRED is not stored: it is read from the agreement
+policy (AgreementPolicy), and only once an administrator has set it (migration 0041).
 """
 
 import uuid
@@ -146,7 +149,16 @@ class ContractDocument(UUIDPrimaryKeyMixin, TimestampMixin, Base):
             "contract_id",
             "input_hash",
             unique=True,
-            postgresql_where=text("status <> 'SUPERSEDED'"),
+            postgresql_where=text("status NOT IN ('SUPERSEDED', 'REJECTED')"),
+        ),
+        CheckConstraint(
+            "status <> 'REJECTED' OR (rejected_at IS NOT NULL AND rejection_reason IS NOT NULL)",
+            name="rejected_has_reason",
+        ),
+        CheckConstraint(
+            "status <> 'PARTIALLY_SIGNED' OR (partially_signed_at IS NOT NULL"
+            " AND signature_note IS NOT NULL)",
+            name="partial_has_note",
         ),
     )
 
@@ -194,6 +206,43 @@ class ContractDocument(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     )
     signed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     superseded_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # Migration 0041: who has signed so far, and a refusal with its reason.
+    partially_signed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    partially_signed_by: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("app_users.id", ondelete="SET NULL")
+    )
+    signature_note: Mapped[str | None] = mapped_column(Text)
+    rejected_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    rejected_by: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("app_users.id", ondelete="SET NULL")
+    )
+    rejection_reason: Mapped[str | None] = mapped_column(Text)
+
+
+class AgreementPolicy(Base):
+    """How long an unsigned agreement stays valid (migration 0041). One row, id 1.
+
+    unsigned_expiry_days is empty until an administrator sets it: until then no agreement
+    reads as expired, and the screens say the policy is not configured. The period is never
+    assumed."""
+
+    __tablename__ = "agreement_policy"
+    __table_args__ = (
+        CheckConstraint("id = 1", name="single_row"),
+        CheckConstraint(
+            "unsigned_expiry_days IS NULL OR unsigned_expiry_days BETWEEN 1 AND 365",
+            name="expiry_days_range",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, server_default=text("1"))
+    unsigned_expiry_days: Mapped[int | None] = mapped_column(Integer)
+    updated_by: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("app_users.id", ondelete="SET NULL")
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=text("now()")
+    )
 
 
 class ContractSignedCopy(UUIDPrimaryKeyMixin, CreatedAtMixin, Base):

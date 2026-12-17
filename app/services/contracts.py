@@ -1509,6 +1509,7 @@ def board_column(status: str, stage: str, agreement: str | None) -> str:
             DocumentStatus.GENERATED: "AGREEMENT_READY",
             DocumentStatus.APPROVED: "AGREEMENT_READY",
             DocumentStatus.SENT_FOR_SIGNATURE: "SENT_FOR_SIGNATURE",
+            DocumentStatus.PARTIALLY_SIGNED: "SENT_FOR_SIGNATURE",
             DocumentStatus.SIGNED: "SIGNED",
         }.get(agreement, "DRAFT")  # type: ignore[call-overload]
     if stage == "SUPERSEDED":
@@ -1520,12 +1521,16 @@ def next_step(key: str, agreement: str | None, missing: list[str], end: date | N
     """What is needed next, in words, for a card."""
     if missing:
         return "Add " + ", ".join(missing) + " before approval"
+    if key == "DRAFT" and agreement == DocumentStatus.REJECTED:
+        return "The agreement was refused: make a new one"
     if key == "DRAFT":
         return "Make the agreement"
     if key == "AGREEMENT_READY":
         if agreement == DocumentStatus.GENERATED:
             return "Approve the agreement"
         return "Send it for signing, or upload the signed copy"
+    if key == "SENT_FOR_SIGNATURE" and agreement == DocumentStatus.PARTIALLY_SIGNED:
+        return "Collect the remaining signatures, then upload the signed copy"
     if key == "SENT_FOR_SIGNATURE":
         return "Upload the signed copy"
     if key == "SIGNED":

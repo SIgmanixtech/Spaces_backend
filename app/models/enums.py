@@ -203,8 +203,14 @@ class DocumentStatus(StrEnum):
     GENERATED = "GENERATED"
     APPROVED = "APPROVED"
     SENT_FOR_SIGNATURE = "SENT_FOR_SIGNATURE"
+    # Signed by some but not all parties (migration 0041). Not signed: the agreement is
+    # SIGNED only when the fully signed copy is uploaded.
+    PARTIALLY_SIGNED = "PARTIALLY_SIGNED"
     SIGNED = "SIGNED"
     SUPERSEDED = "SUPERSEDED"
+    # The tenant declined to sign it (migration 0041), with the reason. Kept as a record;
+    # a new document can then be generated.
+    REJECTED = "REJECTED"
 
 
 class ContractStatus(StrEnum):
@@ -574,3 +580,44 @@ class AccessDeviceAdapter(StrEnum):
 class AccessResult(StrEnum):
     GRANTED = "GRANTED"
     DENIED = "DENIED"
+
+
+class BillingMethod(StrEnum):
+    """How a part month is charged (billing policy, migration 0041). Never assumed: an
+    administrator chooses it on a policy."""
+
+    CALENDAR_DAYS = "CALENDAR_DAYS"
+    FIXED_30_DAYS = "FIXED_30_DAYS"
+    HALF_MONTH = "HALF_MONTH"
+
+
+class MoneyRounding(StrEnum):
+    NEAREST_PAISA = "NEAREST_PAISA"
+    NEAREST_RUPEE = "NEAREST_RUPEE"
+
+
+class BillingPolicyStatus(StrEnum):
+    """DRAFT: previews only, marked "Policy not approved". APPROVED: the agreed rule.
+    RETIRED: kept for the record."""
+
+    DRAFT = "DRAFT"
+    APPROVED = "APPROVED"
+    RETIRED = "RETIRED"
+
+
+class ExceptionStatus(StrEnum):
+    """A reconciliation exception (migration 0041). OPEN until an administrator records
+    the authorised decision; the amounts it reports are never changed here."""
+
+    OPEN = "OPEN"
+    RESOLVED = "RESOLVED"
+    ACCEPTED = "ACCEPTED"
+
+
+class ExceptionCategory(StrEnum):
+    RENT_MISMATCH = "RENT_MISMATCH"
+    UNDER_BILLED = "UNDER_BILLED"
+    DEPOSIT = "DEPOSIT"
+    HISTORICAL_INVOICE = "HISTORICAL_INVOICE"
+    MISSING_DATA = "MISSING_DATA"
+    OTHER = "OTHER"

@@ -23,6 +23,7 @@ from app.api.v1.endpoints import (
     amenities,
     assets,
     auth,
+    billing_policy,
     booking_agreements,
     bookings,
     buildings,
@@ -83,6 +84,7 @@ ADMIN_ROUTERS = (
     historical_invoices.router,
     notifications.router,
     issuers.router,
+    billing_policy.router,
     access.router,
 )
 
