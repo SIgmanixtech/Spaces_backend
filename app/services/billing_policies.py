@@ -39,6 +39,7 @@ from app.schemas.billing_policy import (
 )
 from app.services.base import commit, flush, log_activity, require
 from app.services.billing_calc import Calculation, Policy, SpaceTerm, calculate
+from app.services.customer_rentals import add_months
 from app.services.invoice_tax import contract_gst
 
 
@@ -226,8 +227,11 @@ class BillingPolicyService:
         if due_days is not None:
             return invoice_date + timedelta(days=due_days)
         if contract.payment_due_day:
+            # The contract's payment day in this period, as the monthly drafts set it: a day
+            # already past in the period's first month falls in the next month.
             last = calendar.monthrange(invoice_date.year, invoice_date.month)[1]
-            return invoice_date.replace(day=min(contract.payment_due_day, last))
+            due = invoice_date.replace(day=min(contract.payment_due_day, last))
+            return add_months(due, 1) if due < invoice_date else due
         return None
 
     # --- reconciliation exceptions ---------------------------------------------------------

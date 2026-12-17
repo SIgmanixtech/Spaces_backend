@@ -13,10 +13,12 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.models.agreement import ContractDocument
-from app.models.invoice import Invoice
+from app.models.invoice import Invoice, InvoiceLine
 from app.models.tenant import TenantOccupancy
+from tests.sellers import seller_signed  # noqa: F401  (fixture)
 from tests.test_agreement_records import agreement, make, step, template
 from tests.test_agreements import sign_with_copy, storage  # noqa: F401  (fixture)
+from tests.test_billing import account_with_contract, draft
 from tests.test_booking_agreement_generation import ADMIN
 from tests.test_client_api import hub  # noqa: F401  (fixture)
 from tests.test_contract_signing import pending_contract
@@ -220,7 +222,7 @@ def _schedule_template() -> bytes:
 
     document = docx.Document()
     document.add_paragraph("CONSOLIDATED TEST {{ contract.reference }}")
-    table = document.add_table(rows=3, cols=5)
+    table = document.add_table(rows=3, cols=6)
     table.rows[0].cells[0].text = "{%tr for space in tenant_spaces %}"
     for cell, text in zip(
         table.rows[1].cells,
@@ -229,6 +231,7 @@ def _schedule_template() -> bytes:
             "{{ space.name }}",
             "{{ space.start_date }}",
             "{{ space.rent }}",
+            "{{ space.deposit }}",
             "{{ space.billing }}",
         ],
         strict=True,
@@ -246,13 +249,15 @@ def test_one_agreement_lists_separate_contracts_with_their_own_terms(
     storage,
     db_session: Session,  # noqa: ANN001, F811
 ) -> None:
-    """Akash-like example with test values: two cabins, two contracts, two commencement
-    dates and two rents in one document; neither contract changes."""
+    """The Akash example, rebuilt in the disposable test database with the recorded values:
+    CB-001 at 15,000 from 01 Nov 2026 (deposit 15,000) and CB-002 at 12,000 from 01 Dec 2026
+    (no deposit recorded, left empty). A third, test-only contract is billed quarterly with
+    its own deposit. One document lists each with its own terms; no contract changes."""
     import docx
 
     tenant = api.post(f"{ADMIN}/tenants", json={"name": "Test Member"}).json()
 
-    def contract(space: dict, start: str, rent: str) -> dict:
+    def contract(space: dict, start: str, rent: str, **extra: str) -> dict:
         made = api.post(
             f"{ADMIN}/contracts",
             json={
@@ -261,29 +266,183 @@ def test_one_agreement_lists_separate_contracts_with_their_own_terms(
                 "space_id": space["id"],
                 "start_date": start,
                 "monthly_rent": rent,
+                **extra,
             },
         )
         assert made.status_code == 201, made.text
         api.patch(f"{ADMIN}/contracts/{made.json()['id']}", json={"contract_type": "SPACE_LEASE"})
         return made.json()
 
-    first = contract(hub["cabin"], "2027-11-01", "15000")
-    second = contract(hub["5B"], "2027-12-01", "12000")
-    before = {c["id"]: api.get(f"{ADMIN}/contracts/{c['id']}").json() for c in (first, second)}
+    first = contract(hub["cabin"], "2026-11-01", "15000", security_deposit="15000")
+    second = contract(hub["5B"], "2026-12-01", "12000")
+    third = contract(
+        hub["bay"], "2027-01-01", "9000", security_deposit="27000", billing_frequency="QUARTERLY"
+    )
+    contracts = (first, second, third)
+    before = {c["id"]: api.get(f"{ADMIN}/contracts/{c['id']}").json() for c in contracts}
     template(api, "x", data=_schedule_template())
     document = make(api, first)
     row = db_session.get(ContractDocument, __import__("uuid").UUID(document["id"]))
-    text = "\n".join(
-        " | ".join(cell.text for cell in r.cells)
+    rows = {
+        r.cells[0].text: [cell.text for cell in r.cells]
         for t in docx.Document(__import__("io").BytesIO(storage.get(row.object_path))).tables
         for r in t.rows
+        if r.cells[0].text.startswith("CT-")
+    }
+    rent = lambda v: f"{int(v):,}.00"  # noqa: E731
+    assert rows[first["reference"]][2:] == ["01 Nov 2026", rent(15000), rent(15000), "Monthly"]
+    assert rows[second["reference"]][2:] == ["01 Dec 2026", rent(12000), "", "Monthly"]
+    assert rows[third["reference"]][2:] == ["01 Jan 2027", rent(9000), rent(27000), "Quarterly"]
+    # Generating changed no contract's terms (only its agreement stage is new).
+    terms = (
+        "reference",
+        "start_date",
+        "end_date",
+        "monthly_rent",
+        "security_deposit",
+        "billing_frequency",
+        "space_id",
+        "status",
     )
-    assert first["reference"] in text and second["reference"] in text
-    assert "01 Nov 2027" in text and "01 Dec 2027" in text  # never merged into one date
-    assert "15,000" in text and "12,000" in text
-    assert text.count("Monthly") == 2
-    # Generating changed neither contract's terms (only its agreement stage is new).
-    terms = ("start_date", "end_date", "monthly_rent", "security_deposit", "space_id", "status")
-    for c in (first, second):
+    for c in contracts:
         after = api.get(f"{ADMIN}/contracts/{c['id']}").json()
         assert {k: after[k] for k in terms} == {k: before[c["id"]][k] for k in terms}
+
+
+# --- every step is recorded ------------------------------------------------------------------
+
+
+def _actions(api: TestClient, document: dict) -> list[str]:
+    items = api.get(
+        f"{ADMIN}/activity",
+        params={"entity_type": "contract_documents", "entity_id": document["id"]},
+    ).json()["items"]
+    return sorted(i["action"] for i in items)
+
+
+def test_every_agreement_step_is_audited(api: TestClient, hub: dict, storage) -> None:  # noqa: ANN001, F811
+    contract = pending_contract(api, hub)
+    template(api, "TEST {{ contract.reference }}")
+    document = make(api, contract)
+    step(api, document, "approve")
+    step(api, document, "send")
+    note(api, document, "partially-signed", "Tenant signed; company to sign")
+    sign_with_copy(api, document["id"])
+    actions = _actions(api, document)
+    for expected in ("generated", "approved", "sent_for_signature", "partially_signed"):
+        assert expected in actions, actions
+    assert any(a.startswith("signed_copy") for a in actions), actions
+
+    other = pending_contract(api, hub)
+    refused = make(api, other)
+    step(api, refused, "approve")
+    note(api, refused, "reject", "Different terms asked for")
+    assert {"generated", "approved", "rejected"} <= set(_actions(api, refused))
+
+
+# --- preview with several contracts, GST, maintenance and due date ----------------------------
+
+
+def test_preview_of_several_contracts_uses_each_contracts_own_terms(
+    api: TestClient, hub: dict
+) -> None:
+    """Assumed policy (unsaved, test only): calendar days, both ends counted. GST 18% and
+    the payment day are test values recorded on the test contracts, not assumed."""
+    tenant = api.post(f"{ADMIN}/tenants", json={"name": "Test Two Cabins"}).json()
+    common = {"gst_treatment": "ADDITIONAL", "gst_rate": "18", "payment_due_day": 5}
+
+    def contract(space: dict, start: str, rent: str, maintenance: str) -> dict:
+        made = api.post(
+            f"{ADMIN}/contracts",
+            json={
+                "tenant_id": tenant["id"],
+                "property_id": hub["property"]["id"],
+                "space_id": space["id"],
+                "start_date": start,
+                "monthly_rent": rent,
+                "maintenance_charge": maintenance,
+                **common,
+            },
+        )
+        assert made.status_code == 201, made.text
+        return made.json()
+
+    first = contract(hub["cabin"], "2027-11-01", "15000", "1000")
+    second = contract(hub["5B"], "2027-12-16", "12400", "620")
+    body = {
+        "contract_ids": [second["id"], first["id"]],
+        "period_start": "2027-12-01",
+        "period_end": "2027-12-31",
+        "policy": {"name": "Unsaved calendar", "method": "CALENDAR_DAYS"},
+    }
+    result = api.post(f"{ADMIN}/billing-calculations/preview", json=body).json()
+    lines = {line["label"].split(" / ")[0]: line for line in result["lines"]}
+    full, part = lines[first["reference"]], lines[second["reference"]]
+    assert (full["days_occupied"], Decimal(full["rent"])) == (31, Decimal("15000"))
+    assert (part["days_occupied"], Decimal(part["rent"])) == (16, Decimal("6400.00"))
+    assert Decimal(part["maintenance"]) == Decimal("320.00")
+    taxable = Decimal("15000") + Decimal("1000") + Decimal("6400.00") + Decimal("320.00")
+    assert Decimal(result["taxable"]) == taxable
+    assert (
+        Decimal(result["cgst"])
+        == Decimal(result["sgst"])
+        == (taxable * 9 / 100).quantize(Decimal("0.01"))
+    )
+    assert Decimal(result["total"]) == (taxable * Decimal("1.18")).quantize(Decimal("1"))
+    assert result["due_date"] == "2027-12-05"
+    # A 15th-to-14th period: the payment day already past in December falls in January.
+    body.update(period_start="2027-12-15", period_end="2028-01-14")
+    assert (
+        api.post(f"{ADMIN}/billing-calculations/preview", json=body).json()["due_date"]
+        == "2028-01-05"
+    )
+    # A quarter is refused rather than charged as one month.
+    body.update(period_start="2028-01-01", period_end="2028-03-31")
+    assert api.post(f"{ADMIN}/billing-calculations/preview", json=body).status_code == 400
+
+
+def test_approving_a_policy_changes_no_invoice(
+    api: TestClient,
+    hub: dict,
+    storage,
+    db_session: Session,
+    seller_signed: dict,  # noqa: ANN001, F811
+) -> None:
+    account, contract = account_with_contract(api, hub)
+    invoice = draft(
+        api, account, contract_id=contract["id"], period_start="2026-11-01", period_end="2026-11-30"
+    )
+    lines = [{"category": "SPACE_FEE", "description": "Space Fee, November", "amount": "12000"}]
+    assert (
+        api.put(f"{ADMIN}/invoices/{invoice['id']}/lines", json={"lines": lines}).status_code == 200
+    )
+
+    def snapshot() -> list[tuple]:
+        db_session.expire_all()
+        invoices = [
+            (i.id, i.reference, i.status, i.updated_at)
+            for i in db_session.scalars(select(Invoice).order_by(Invoice.id))
+        ]
+        lines = [
+            (line.id, line.amount, line.updated_at)
+            for line in db_session.scalars(select(InvoiceLine).order_by(InvoiceLine.id))
+        ]
+        return invoices + lines
+
+    before = snapshot()
+    assert before
+    made = api.post(f"{ADMIN}/billing-policies", json=HALF).json()
+    approved = api.post(f"{ADMIN}/billing-policies/{made['id']}/approve")
+    assert approved.status_code == 200 and approved.json()["status"] == "APPROVED"
+    preview = api.post(
+        f"{ADMIN}/billing-calculations/preview",
+        json={
+            "contract_ids": [contract["id"]],
+            "period_start": "2026-11-01",
+            "period_end": "2026-11-30",
+            "policy_id": made["id"],
+        },
+    ).json()
+    assert preview["policy_approved"] is True
+    assert not any("Policy not approved" in w for w in preview["warnings"])
+    assert snapshot() == before

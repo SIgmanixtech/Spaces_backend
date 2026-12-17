@@ -4,7 +4,7 @@ Every test names the policy it ASSUMES. These policies are test fixtures only: n
 is the business's agreed rule, which an administrator approves separately.
 """
 
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal
 
 import pytest
@@ -160,3 +160,57 @@ def test_period_and_input_checks() -> None:
     # Start date not counted (assumed): starting on the last day occupies nothing.
     late = Policy("Test: start excluded", BillingMethod.CALENDAR_DAYS, start_inclusive=False)
     assert occupied_days(SpaceTerm("X", D("1"), date(2026, 12, 31)), *DEC, late) == 0
+
+
+def test_thirty_and_thirty_one_day_months() -> None:
+    """Assumed policies: calendar days and fixed 30 days, both ends counted. The same
+    start day charges differently in a 30-day and a 31-day month only by calendar days."""
+    rent = Decimal("31000.00")
+    november = calculate(
+        [SpaceTerm("T / 30", rent, date(2027, 11, 16))],
+        date(2027, 11, 1),
+        date(2027, 11, 30),
+        CALENDAR,
+    )
+    assert november.lines[0].days_occupied == 15 and november.rent == Decimal("15500.00")
+    december = calculate(
+        [SpaceTerm("T / 31", rent, date(2027, 12, 16))],
+        date(2027, 12, 1),
+        date(2027, 12, 31),
+        CALENDAR,
+    )
+    assert december.lines[0].days_occupied == 16 and december.rent == Decimal("16000.00")
+    # Fixed 30: 16 days are 16/30 in either month.
+    for start, end in (
+        (date(2027, 11, 1), date(2027, 11, 30)),
+        (date(2027, 12, 1), date(2027, 12, 31)),
+    ):
+        fixed = calculate([SpaceTerm("T", rent, end - timedelta(days=15))], start, end, FIXED_30)
+        assert fixed.rent == Decimal("16533.33")
+    # A whole 31-day or 28/29-day month is the full amount, never 31/30 or 28/30.
+    for start, end in (
+        (date(2027, 12, 1), date(2027, 12, 31)),
+        (date(2028, 2, 1), date(2028, 2, 29)),
+    ):
+        assert calculate([SpaceTerm("T", rent, start)], start, end, FIXED_30).rent == rent
+
+
+def test_half_month_in_february() -> None:
+    """Assumed policy: half month when occupied at most 15 days. From 15 Feb 2028 (leap
+    year) is 15 days: half. From 14 Feb 2028 is 16 days: full."""
+    rent = Decimal("10000.00")
+    feb = (date(2028, 2, 1), date(2028, 2, 29))
+    assert calculate([SpaceTerm("T", rent, date(2028, 2, 15))], *feb, HALF).rent == Decimal(
+        "5000.00"
+    )
+    assert calculate([SpaceTerm("T", rent, date(2028, 2, 14))], *feb, HALF).rent == rent
+
+
+def test_a_period_is_at_most_one_month() -> None:
+    """Assumed policy: calendar days. The amounts are monthly, so a quarter is refused
+    instead of charging one month; a 15th-to-14th month is accepted."""
+    term = [SpaceTerm("T", Decimal("12000.00"), date(2027, 1, 1))]
+    with pytest.raises(BadRequestError, match="at most one month"):
+        calculate(term, date(2027, 1, 1), date(2027, 3, 31), CALENDAR)
+    across = calculate(term, date(2027, 12, 15), date(2028, 1, 14), CALENDAR)
+    assert across.lines[0].days_in_period == 31 and across.rent == Decimal("12000.00")

@@ -28,6 +28,7 @@ from app.models.enums import BillingMethod, MoneyRounding
 from app.services.invoice_tax import has_gst, invoice_totals
 
 ZERO = Decimal("0.00")
+MAX_PERIOD_DAYS = 31  # every monthly period, including the 15th-to-14th kind
 STEP = {MoneyRounding.NEAREST_PAISA: Decimal("0.01"), MoneyRounding.NEAREST_RUPEE: Decimal("1")}
 
 
@@ -160,6 +161,12 @@ def calculate(
     if not terms:
         raise BadRequestError("Nothing to calculate: no contract or space.")
     period_days = (period_end - period_start).days + 1
+    if period_days > MAX_PERIOD_DAYS:
+        # The amounts are monthly: a longer period would still charge one month.
+        raise BadRequestError(
+            f"A billing period is at most one month ({MAX_PERIOD_DAYS} days); "
+            "work out a longer period month by month."
+        )
     warnings: list[str] = []
     if not policy.approved:
         warnings.append("Policy not approved: this is a preview, not the agreed rule.")
