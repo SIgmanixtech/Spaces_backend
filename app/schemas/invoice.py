@@ -51,6 +51,12 @@ class InvoiceCreate(InputSchema):
         return self
 
 
+class InvoiceSplit(InputSchema):
+    """Share a draft half and half with another biller allowed for its property."""
+
+    issuer_profile_id: uuid.UUID = Field(description="The biller of the other half.")
+
+
 class InvoiceUpdate(UpdateSchema):
     """Only a draft."""
 

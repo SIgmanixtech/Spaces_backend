@@ -27,6 +27,7 @@ from app.schemas.invoice import (
     InvoiceEmailResult,
     InvoiceLines,
     InvoiceRead,
+    InvoiceSplit,
     InvoiceUpdate,
     LedgerPage,
     LedgerRow,
@@ -344,6 +345,20 @@ def email_invoice_again(
     InvoiceService(session, admin).get(invoice_id)  # 404 when it does not exist
     outcome = email_invoice(session, admin, invoice_id, storage, again=True)
     return InvoiceEmailResult(emailed_to=outcome.sent_to, problem=outcome.problem)
+
+
+@router.post(
+    "/invoices/{invoice_id}/split",
+    response_model=list[InvoiceRead],
+    responses={**NOT_FOUND, **STEP},
+    summary="Split a draft half and half between two billers",
+)
+def split_invoice(
+    admin: CurrentAdmin, session: DbSession, invoice_id: uuid.UUID, body: InvoiceSplit
+) -> list[InvoiceRead]:
+    """This draft keeps half; a new draft for the other biller gets the other half. The two
+    add up to the original. Nothing is issued or sent."""
+    return InvoiceService(session, admin).split(invoice_id, body.issuer_profile_id)
 
 
 @router.post(

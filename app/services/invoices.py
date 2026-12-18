@@ -23,7 +23,7 @@ import uuid
 from collections import defaultdict
 from collections.abc import Callable
 from datetime import UTC, datetime
-from decimal import Decimal
+from decimal import ROUND_DOWN, Decimal
 from typing import Any, Literal
 
 from sqlalchemy import func, or_, select
@@ -32,6 +32,7 @@ from sqlalchemy.orm import Session
 from app.core.errors import BadRequestError, ConflictError, NotFoundError
 from app.models.account import Account
 from app.models.booking import Booking
+from app.models.company import CompanyProfile
 from app.models.enums import (
     BookingStatus,
     ChargeCategory,
@@ -578,6 +579,83 @@ class InvoiceService:
         )
         commit(self.session)
         return self.get(invoice.id)
+
+    def split(self, invoice_id: uuid.UUID, other_issuer_id: uuid.UUID) -> list[InvoiceRead]:
+        """Share a draft half and half between its biller and another allowed biller: this
+        draft keeps one half, a new draft for the other biller gets the other half. Each
+        line is halved to the paisa (any odd paisa stays on this draft), so the two always
+        add up to what this draft billed. Nothing is issued or sent."""
+        invoice = self._invoice(invoice_id, lock=True)
+        self._draft(invoice)
+        _, tenant = self._account(invoice.account_id)
+        if invoice.booking_id is not None:
+            raise ConflictError("A booking has one invoice; it cannot be split between billers.")
+        property_id, _ = invoice_place(self.session, invoice)
+        if property_id is None:
+            raise BadRequestError("Choose the contract first: it says which property this is.")
+        current, current_name = self._issuer_of(invoice)
+        if current is None:
+            raise BadRequestError("Choose this invoice's biller first.")
+        if other_issuer_id == current:
+            raise BadRequestError("Choose a different biller for the other half.")
+        if other_issuer_id not in permitted_ids(self.session, property_id):
+            raise ConflictError("That company is not allowed to invoice for this property.")
+        lines = list(
+            self.session.scalars(
+                select(InvoiceLine)
+                .where(InvoiceLine.invoice_id == invoice.id)
+                .order_by(InvoiceLine.sort_order)
+            )
+        )
+        if not lines:
+            raise ConflictError("Add the lines first; then split the invoice.")
+        if any(line.expense_id for line in lines):
+            raise ConflictError(
+                "A reimbursed expense is billed whole; take it off before splitting."
+            )
+        copy = Invoice(
+            account_id=invoice.account_id,
+            contract_id=invoice.contract_id,
+            invoice_date=invoice.invoice_date,
+            due_date=invoice.due_date,
+            period_start=invoice.period_start,
+            period_end=invoice.period_end,
+            currency=invoice.currency,
+            notes=invoice.notes,
+            gst_treatment=invoice.gst_treatment,
+            gst_rate=invoice.gst_rate,
+            issuer_profile_id=other_issuer_id,
+            created_by=self.actor.id,
+            updated_by=self.actor.id,
+        )
+        self.session.add(copy)
+        flush(self.session)
+        self.session.refresh(copy, ["reference"])
+        invoice.issuer_profile_id = current  # fixed, so a later default change cannot move it
+        invoice.updated_by = self.actor.id
+        for line in lines:
+            other = (line.amount / 2).quantize(Decimal("0.01"), ROUND_DOWN)
+            line.amount = line.amount - other
+            self.session.add(
+                InvoiceLine(
+                    invoice_id=copy.id,
+                    category=line.category,
+                    description=line.description,
+                    amount=other,
+                    sort_order=line.sort_order,
+                )
+            )
+        other_name = self.session.scalar(
+            select(CompanyProfile.legal_name).where(CompanyProfile.id == other_issuer_id)
+        )
+        message = (
+            f"Invoice {invoice.reference} for {tenant.name} split half and half: "
+            f"{current_name} keeps {invoice.reference}, {other_name} bills {copy.reference}."
+        )
+        self._log("invoices", "split", invoice.id, message)
+        self._log("invoices", "created", copy.id, message)
+        commit(self.session)
+        return [self.get(invoice.id), self.get(copy.id)]
 
     def suggestions(self, invoice_id: uuid.UUID) -> list[LineSuggestion]:
         """From approved contract terms and reviewed expenses only; nothing is added until

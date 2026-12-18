@@ -360,3 +360,46 @@ def test_one_lakh_shared_fifty_fifty_gives_two_internal_shares_and_no_invoice(
     assert all(isinstance(row, InvoiceAllocation) for row in added)  # never an Invoice
     assert not any(isinstance(row, Invoice) for row in added)
     db_session.rollback()
+
+
+def test_a_draft_is_split_half_and_half_between_two_billers(
+    api: TestClient, hub: dict, storage: object
+) -> None:
+    """Owner request of 18 Dec 2026: when an invoice is made, the biller can be changed, and
+    an invoice can be shared 50/50 between two billers as two invoices to the tenant. Test
+    amounts and names only."""
+    own = seller(api, hub)
+    prop = hub["property"]["id"]
+    second = sign(api, profile(api, **OTHER))
+    number(api, second, 1)
+    lease = drafts(api, hub, monthly_rent="100001")["LEASE"]
+    before = read(api, lease)
+    split = f"{ADMIN}/invoices/{lease['id']}/split"
+    # Only a biller allowed for the property, and not the same one.
+    assert api.post(split, json={"issuer_profile_id": second["id"]}).status_code == 409
+    put(api, f"properties/{prop}/issuers", {"company_profile_ids": [second["id"]]})
+    assert api.post(split, json={"issuer_profile_id": own["id"]}).status_code == 400
+    count = len(invoices(api))
+    response = api.post(split, json={"issuer_profile_id": second["id"]})
+    assert response.status_code == 200, response.text
+    kept, other = response.json()
+    assert len(invoices(api)) == count + 1
+    assert (kept["id"], kept["issuer_name"]) == (lease["id"], own["legal_name"])
+    assert other["issuer_name"] == "Second Issuer LLP" and other["status"] == "DRAFT"
+    # Halves to the paisa, the odd paisa stays on the first; together exactly the original.
+    halves = [Decimal(kept["taxable"]), Decimal(other["taxable"])]
+    assert sum(halves) == Decimal(before["taxable"])
+    assert halves[0] - halves[1] in (Decimal("0"), Decimal("0.01"))
+    assert (other["period_start"], other["period_end"], other["contract_id"]) == (
+        before["period_start"],
+        before["period_end"],
+        before["contract_id"],
+    )
+    # Each is issued by its own biller from its own number series.
+    a = api.post(f"{ADMIN}/invoices/{kept['id']}/issue").json()
+    b = api.post(f"{ADMIN}/invoices/{other['id']}/issue")
+    assert b.status_code == 200, b.text
+    assert a["issuer_name"] == own["legal_name"] and b.json()["issuer_name"] == "Second Issuer LLP"
+    assert b.json()["invoice_number"].endswith("-001")
+    # An issued invoice is never split.
+    assert api.post(split, json={"issuer_profile_id": second["id"]}).status_code == 409
