@@ -15,6 +15,8 @@ httpx==0.28.1
 docxtpl==0.19.1
 # Invoice PDFs
 reportlab==5.1.2
+# Signature and logo images are decoded once on upload (also used by reportlab)
+pillow==13.0.0
 # Lead spreadsheet import (Phase 3B-1): reads .xlsx files; formulas are never calculated
 openpyxl==3.1.5
 # Optional AI reading of search sentences (off unless SEARCH_AI_ENABLED and a key are set)

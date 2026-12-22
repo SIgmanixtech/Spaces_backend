@@ -414,3 +414,18 @@ def test_a_missing_issuer_detail_is_shown_and_stops_issuing(
     problems = api.get(f"{ADMIN}/invoices/{draft['id']}").json()["issue_problems"]
     assert any("signature" in p for p in problems), problems
     assert any("bank account number" in p for p in problems), problems
+
+
+def test_a_damaged_signature_or_logo_image_is_refused_on_upload(
+    api: TestClient, hub: dict, storage: object
+) -> None:
+    """A file with a PNG header but broken image data used to be accepted and only failed
+    when an invoice was drawn with it (found on 22 Dec 2026)."""
+    alpha, _ = two_issuers(api, hub)
+    broken = png()[:-20] + b"\x00" * 20
+    for field in ("signature", "logo"):
+        path = f"{ADMIN}/company-profiles/{alpha['id']}/{field}"
+        refused = api.put(path, files={field: (f"{field}.png", broken)})
+        assert refused.status_code == 400, refused.text
+        assert "complete PNG or JPG" in refused.json()["detail"]
+        assert api.put(path, files={field: (f"{field}.png", png(40))}).status_code == 200

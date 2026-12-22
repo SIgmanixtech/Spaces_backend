@@ -11,10 +11,12 @@ signed, and nothing in the signing workflow reads it.
 from __future__ import annotations
 
 import contextlib
+import io
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
+from PIL import Image
 from sqlalchemy.orm import Session
 
 from app.core.errors import BadRequestError, NotFoundError
@@ -48,6 +50,13 @@ def check_signature(data: bytes) -> SignatureUpload:
         raise BadRequestError("The signature must be a complete PNG or JPG image.")
     if content.width and content.height and content.width * content.height > SIGNATURE_MAX_PIXELS:
         raise BadRequestError("The signature image is too large (over 25 megapixels).")
+    # The header alone is not enough: a damaged image would only fail when an invoice or
+    # agreement is drawn with it (22 Dec 2026). Decode it once now.
+    try:
+        with Image.open(io.BytesIO(data)) as image:
+            image.load()
+    except Exception as exc:  # Pillow raises several kinds for damaged files
+        raise BadRequestError("The signature must be a complete PNG or JPG image.") from exc
     return SignatureUpload(data, content.content_type)
 
 
