@@ -170,6 +170,19 @@ class TenantOccupancy(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         ),
         CheckConstraint("main_contract_id IS NULL OR main_contract_id <> id", name="not_own_main"),
         CheckConstraint(
+            "escalation_percent IS NULL OR (escalation_percent > 0 AND escalation_percent <= 100)",
+            name="escalation_percent_range",
+        ),
+        CheckConstraint(
+            "escalation_interval_months IS NULL OR "
+            "(escalation_interval_months >= 1 AND escalation_interval_months <= 120)",
+            name="escalation_interval_range",
+        ),
+        CheckConstraint(
+            "(escalation_percent IS NULL) = (escalation_interval_months IS NULL)",
+            name="escalation_complete",
+        ),
+        CheckConstraint(
             "renews_contract_id IS NULL OR renews_contract_id <> id", name="not_own_renewal"
         ),
         CheckConstraint(
@@ -322,6 +335,10 @@ class TenantOccupancy(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     billing_frequency: Mapped[str | None] = mapped_column(String(16))
     gst_treatment: Mapped[str | None] = mapped_column(String(16))
     gst_rate: Mapped[Decimal | None] = mapped_column(Numeric(5, 2))
+    # Migration 0042: the agreed rent escalation, compounding every interval counted from the
+    # start date (5% every 12 months). Both empty: the rent never escalates.
+    escalation_percent: Mapped[Decimal | None] = mapped_column(Numeric(5, 2))
+    escalation_interval_months: Mapped[int | None] = mapped_column(SmallInteger)
 
 
 TENANT_DOCUMENT_TYPES = (

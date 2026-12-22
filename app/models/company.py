@@ -80,6 +80,8 @@ class CompanyProfile(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     lease_sac_code: Mapped[str | None] = mapped_column(String(6))
     maintenance_sac_code: Mapped[str | None] = mapped_column(String(6))
     signature_path: Mapped[str | None] = mapped_column(String(500))
+    # The logo printed on its invoices (migration 0042); kept while an issued invoice prints it.
+    logo_path: Mapped[str | None] = mapped_column(String(500))
     notes: Mapped[str | None] = mapped_column(Text)
     entity_type: Mapped[str] = mapped_column(String(12), nullable=False, server_default="COMPANY")
     brand_names: Mapped[list[str]] = mapped_column(

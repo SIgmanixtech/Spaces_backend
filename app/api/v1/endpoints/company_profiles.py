@@ -126,6 +126,51 @@ def delete_profile_signature(
     return CompanyProfileService(session, admin).remove_signature(profile_id)
 
 
+@router.get(
+    "/{profile_id}/logo",
+    response_model=LinkRead,
+    responses=NOT_FOUND,
+    summary="A short-lived link to the logo printed on invoices",
+)
+def get_profile_logo(
+    admin: CurrentAdmin, session: DbSession, storage: Storage, profile_id: uuid.UUID
+) -> LinkRead:
+    url = CompanyProfileService(session, admin).logo_link(profile_id, storage)
+    return LinkRead(url=url, expires_in=LINK_SECONDS)
+
+
+@router.put(
+    "/{profile_id}/logo",
+    response_model=CompanyProfileRead,
+    responses={**NOT_FOUND, 400: _error("Not a PNG or JPG image, or larger than 2 MB.")},
+    summary="Add or replace the logo printed on invoices",
+)
+def put_profile_logo(
+    admin: CurrentAdmin,
+    session: DbSession,
+    storage: Storage,
+    profile_id: uuid.UUID,
+    logo: UploadFile,
+) -> CompanyProfileRead:
+    """PNG or JPG, at most 2 MB. Printed on invoices issued from now on; invoices already
+    issued keep theirs."""
+    return CompanyProfileService(session, admin).set_logo(
+        profile_id, logo.file.read(SIGNATURE_MAX_BYTES + 1), storage
+    )
+
+
+@router.delete(
+    "/{profile_id}/logo",
+    response_model=CompanyProfileRead,
+    responses=NOT_FOUND,
+    summary="Stop printing the logo on new invoices",
+)
+def delete_profile_logo(
+    admin: CurrentAdmin, session: DbSession, profile_id: uuid.UUID
+) -> CompanyProfileRead:
+    return CompanyProfileService(session, admin).remove_logo(profile_id)
+
+
 @router.put(
     "/{profile_id}/properties",
     response_model=CompanyProfileRead,

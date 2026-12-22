@@ -525,9 +525,13 @@ def test_the_signature_and_details_stay_as_issued(
     db_session.expire_all()
     assert db_session.scalar(select(CompanyProfile.signature_path)) is None
     assert images(priya.get(my_pdf)) == [bytes([10, 10, 10])]
+    # 22 Dec 2026: an issued invoice is served from the PDF saved when it was issued, so
+    # its signature file is no longer read; the saved PDF itself is never replaced.
     storage.delete(db_session.scalar(select(Invoice.seller_signature_path)))
+    assert images(priya.get(my_pdf)) == [bytes([10, 10, 10])]
+    storage.delete(db_session.scalar(select(Invoice.issued_pdf_path)))
     missing = api.get(pdf)
-    assert missing.status_code == 409 and "signature" in missing.json()["detail"]
+    assert missing.status_code == 409 and "saved PDF" in missing.json()["detail"]
     assert "Contact the property team" in priya.get(my_pdf).json()["detail"]
 
 

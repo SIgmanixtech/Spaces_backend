@@ -158,6 +158,7 @@ class CompanyProfileRead(ReadSchema):
     lease_sac_code: str | None = None
     maintenance_sac_code: str | None = None
     has_signature: bool = False
+    has_logo: bool = False
     entity_type: Literal["COMPANY", "INDIVIDUAL"] = "COMPANY"
     brand_names: list[str] = Field(default_factory=list)
     verification_status: Literal["UNVERIFIED", "VERIFIED"] = "UNVERIFIED"

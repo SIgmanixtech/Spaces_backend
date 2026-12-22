@@ -15,7 +15,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.api.v1.endpoints.files import get_storage
+from app.api.v1.endpoints.files import get_storage, get_storage_factory
 from app.main import app
 from app.models import Tenant
 from app.services.files import FileService
@@ -62,8 +62,10 @@ def text_of(data: bytes) -> str:
 def storage(tmp_path: Path) -> Iterator[LocalStorage]:
     local = LocalStorage(tmp_path, "http://testserver")
     app.dependency_overrides[get_storage] = lambda: local
+    app.dependency_overrides[get_storage_factory] = lambda: lambda: local  # issuing saves its PDF
     yield local
     app.dependency_overrides.pop(get_storage, None)
+    app.dependency_overrides.pop(get_storage_factory, None)
 
 
 SIGNED_PDF = b"%PDF-1.4\n% a scan of the paper-signed agreement\n"

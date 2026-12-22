@@ -50,8 +50,22 @@ def verify(api: TestClient, profile: dict) -> dict:
     return response.json()
 
 
+# Bank details every issued invoice needs (22 Dec 2026); invented.
+READY_BANK = {
+    "bank_name": "Yes Bank",
+    "bank_account_name": "SIGMANIX TEST",
+    "bank_account_number": "000111222333",
+    "bank_ifsc": "YESB0001196",
+}
+
+
 def sign(api: TestClient, profile: dict, shade: int = 0, verified: bool = True) -> dict:
-    """Its signature image and, unless asked not to, verified: ready to issue invoices."""
+    """Its signature image, bank details where it has none, and, unless asked not to,
+    verified: ready to issue invoices."""
+    missing = {k: v for k, v in READY_BANK.items() if not profile.get(k)}
+    if missing:
+        filled = api.patch(f"{ADMIN}/company-profiles/{profile['id']}", json=missing)
+        assert filled.status_code == 200, filled.text
     path = f"{ADMIN}/company-profiles/{profile['id']}/signature"
     response = api.put(path, files={"signature": ("signature.png", png(shade))})
     assert response.status_code == 200, response.text

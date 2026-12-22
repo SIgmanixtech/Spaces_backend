@@ -90,6 +90,7 @@ class CompanyProfileService:
                 **{k: getattr(p, k) for k in (*FIELD_NAMES, "id", "created_at", "updated_at")},
                 properties=owned[p.id],
                 has_signature=p.signature_path is not None,
+                has_logo=p.logo_path is not None,
                 verification_status=p.verification_status,
                 verified_at=p.verified_at,
                 verification_note=p.verification_note,
@@ -249,6 +250,59 @@ class CompanyProfileService:
         )
         commit(self.session)
         return self.get(profile.id)
+
+    def set_logo(
+        self, profile_id: uuid.UUID, data: bytes, storage: ObjectStorage
+    ) -> CompanyProfileRead:
+        """The logo printed on invoices issued from now on (22 Dec 2026). The image before it
+        is not deleted: invoices already issued keep printing it."""
+        try:  # the same rule as a signature: PNG or JPG, at most 2 MB
+            upload = check_signature(data)
+        except BadRequestError as exc:
+            raise BadRequestError(exc.detail.replace("signature", "logo")) from exc
+        profile = self._get(profile_id)
+        path = (
+            f"company-profiles/{profile.id}/logo-{uuid.uuid4().hex}"
+            f".{SIGNATURE_TYPES[upload.content_type]}"
+        )
+        storage.put(path, upload.data, upload.content_type)
+        try:
+            replaced = profile.logo_path is not None
+            profile.logo_path = path
+            profile.updated_by = self.actor.id
+            self._log(
+                "logo_replaced" if replaced else "logo_added",
+                profile,
+                f'Company profile "{profile.legal_name}": invoice logo '
+                f"{'replaced' if replaced else 'added'}. Invoices already issued are unchanged.",
+            )
+            commit(self.session)
+        except BaseException:
+            self.session.rollback()
+            storage.delete(path)
+            raise
+        return self.get(profile.id)
+
+    def remove_logo(self, profile_id: uuid.UUID) -> CompanyProfileRead:
+        profile = self._get(profile_id)
+        if profile.logo_path is None:
+            raise NotFoundError("This profile has no logo.")
+        profile.logo_path = None
+        profile.updated_by = self.actor.id
+        self._log(
+            "logo_removed",
+            profile,
+            f'Company profile "{profile.legal_name}": invoice logo removed. Invoices already '
+            "issued are unchanged.",
+        )
+        commit(self.session)
+        return self.get(profile.id)
+
+    def logo_link(self, profile_id: uuid.UUID, storage: ObjectStorage) -> str:
+        profile = self._get(profile_id)
+        if profile.logo_path is None:
+            raise NotFoundError("This profile has no logo.")
+        return storage.signed_url(profile.logo_path, LINK_SECONDS).url
 
     def signature_link(self, profile_id: uuid.UUID, storage: ObjectStorage) -> str:
         profile = self._get(profile_id)

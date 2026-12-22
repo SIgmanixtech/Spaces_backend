@@ -71,6 +71,29 @@ SELLER = (
     "maintenance_sac_code",
 )
 BUYER = ("name", "company_name", "registered_address", "gstin", "email", "phone")
+# What every invoice needs from its issuer, with or without GST (22 Dec 2026): who it is,
+# where, and the account the customer pays into. GSTIN and SAC codes are checked for a tax
+# invoice (invoice_tax.issue_problems), the signature image by the invoice service.
+REQUIRED_SELLER = (
+    ("legal_name", "legal name"),
+    ("registered_address", "registered address"),
+    ("bank_name", "bank name"),
+    ("bank_account_name", "bank account holder's name"),
+    ("bank_account_number", "bank account number"),
+    ("bank_ifsc", "bank IFSC"),
+)
+
+
+def seller_problems(seller: dict[str, Any]) -> list[str]:
+    """The issuer details an invoice cannot be issued without; worded like the GST checks,
+    so a detail both ask for is listed once."""
+    return [
+        f"Missing: The seller's {label} (company profile)."
+        for key, label in REQUIRED_SELLER
+        if not (seller.get(key) or "").strip()
+    ]
+
+
 NO_SELLER = (
     "The PDF needs the company that bills this invoice. Link a company profile to the "
     "property (Contracts > Company Profiles). If the invoice has no contract and the tenant "
@@ -130,20 +153,23 @@ def _seller(session: Session, invoice: Invoice, tenant_id: uuid.UUID) -> Company
     return session.get(CompanyProfile, only) if only else None
 
 
-def resolve_issuer(session: Session, invoice: Invoice) -> CompanyProfile | None:
-    """Who issues (or issued) the invoice, as a profile."""
-    tenant_id = session.scalars(
-        select(Account.tenant_id).where(Account.id == invoice.account_id)
-    ).one()
-    return _seller(session, invoice, tenant_id)
+def _tenant_of(session: Session, invoice: Invoice) -> uuid.UUID:
+    return session.scalars(select(Account.tenant_id).where(Account.id == invoice.account_id)).one()
 
 
-def seller_signature(session: Session, invoice: Invoice) -> str | None:
+def resolve_issuer(
+    session: Session, invoice: Invoice, tenant_id: uuid.UUID | None = None
+) -> CompanyProfile | None:
+    """Who issues (or issued) the invoice, as a profile. ``tenant_id`` for an invoice that
+    is not saved yet."""
+    return _seller(session, invoice, tenant_id or _tenant_of(session, invoice))
+
+
+def seller_signature(
+    session: Session, invoice: Invoice, tenant_id: uuid.UUID | None = None
+) -> str | None:
     """Where the seller's signature image is now; kept on the invoice when it is issued."""
-    tenant_id = session.scalars(
-        select(Account.tenant_id).where(Account.id == invoice.account_id)
-    ).one()
-    seller = _seller(session, invoice, tenant_id)
+    seller = resolve_issuer(session, invoice, tenant_id)
     return seller.signature_path if seller else None
 
 
@@ -206,6 +232,11 @@ def invoice_details(session: Session, invoice: Invoice) -> dict[str, Any] | None
         .join(Account, Account.tenant_id == Tenant.id)
         .where(Account.id == invoice.account_id)
     ).one()
+    return details_for(session, invoice, tenant)
+
+
+def details_for(session: Session, invoice: Invoice, tenant: Tenant) -> dict[str, Any] | None:
+    """As ``invoice_details``, for an invoice that may not be saved yet (a preview)."""
     seller = _seller(session, invoice, tenant.id)
     if seller is None:
         return None
@@ -217,12 +248,16 @@ def invoice_details(session: Session, invoice: Invoice) -> dict[str, Any] | None
 
 
 def invoice_pdf(
-    session: Session, invoice: Invoice, read: InvoiceRead, signature: bytes | None = None
+    session: Session,
+    invoice: Invoice,
+    read: InvoiceRead,
+    signature: bytes | None = None,
+    logo: bytes | None = None,
 ) -> bytes:
     details = invoice_details(session, invoice)
     if details is None:
         raise ConflictError(NO_SELLER)
-    return render(read, details, signature)
+    return render(read, details, signature, logo)
 
 
 def whole_months(start: date | None, end: date | None) -> int | None:
@@ -257,6 +292,7 @@ WIDTH = 182 * mm
 THIN, THICK = 0.6, 1.3
 ITEM_ROWS = 6  # the samples always have six, empty ones included
 SIGNATURE_WIDTH, SIGNATURE_HEIGHT = 48 * mm, 14 * mm
+LOGO_WIDTH, LOGO_HEIGHT = 50 * mm, 16 * mm
 
 
 def _text(value: object) -> str:
@@ -306,13 +342,23 @@ def _gap(height: float) -> Table:
     return _table([[""]], [1], [], rowHeights=[height])
 
 
-def _signature(data: bytes) -> Image:
+def _picture(data: bytes, box: tuple[float, float], what: str) -> Image:
     try:
         width, height = ImageReader(io.BytesIO(data)).getSize()
     except Exception as exc:
-        raise ConflictError("The signature image on this invoice could not be read.") from exc
-    scale = min(SIGNATURE_WIDTH / width, SIGNATURE_HEIGHT / height)
+        raise ConflictError(f"The {what} image on this invoice could not be read.") from exc
+    scale = min(box[0] / width, box[1] / height)
     return Image(io.BytesIO(data), width * scale, height * scale, mask="auto")
+
+
+def _signature(data: bytes) -> Image:
+    return _picture(data, (SIGNATURE_WIDTH, SIGNATURE_HEIGHT), "signature")
+
+
+def _logo(data: bytes) -> Image:
+    image = _picture(data, (LOGO_WIDTH, LOGO_HEIGHT), "logo")
+    image.hAlign = "LEFT"
+    return image
 
 
 def _words(total: Decimal) -> str:
@@ -328,7 +374,12 @@ def _rate(value: Decimal) -> str:
     return f"{value.normalize():f}%"
 
 
-def render(read: InvoiceRead, details: dict[str, Any], signature: bytes | None = None) -> bytes:
+def render(
+    read: InvoiceRead,
+    details: dict[str, Any],
+    signature: bytes | None = None,
+    logo: bytes | None = None,
+) -> bytes:
     seller, buyer, place = details["seller"], details["buyer"], details.get("place")
     taxed = has_gst(read.gst_treatment) and read.gst_rate is not None
     totals = invoice_totals([x.amount for x in read.lines], read.gst_treatment, read.gst_rate)
@@ -354,7 +405,9 @@ def render(read: InvoiceRead, details: dict[str, Any], signature: bytes | None =
     )
     under = ("LINEBELOW", (0, 0), (-1, -1), THIN, INK)
 
-    story: list[Any] = [
+    # The issuer's logo, above the title, when its profile has one.
+    story: list[Any] = [_logo(logo), Spacer(1, 3 * mm)] if logo else []
+    story += [
         _table([[_p(title, TITLE)]], [1], [("LINEABOVE", (0, 0), (-1, 0), THICK, INK), under]),
         _table(
             [

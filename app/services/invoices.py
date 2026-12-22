@@ -76,6 +76,7 @@ from app.services.invoice_pdf import (
     invoice_pdf,
     invoice_place,
     resolve_issuer,
+    seller_problems,
     seller_signature,
 )
 from app.services.invoice_tax import (
@@ -128,6 +129,68 @@ def _purpose(invoice: Invoice, categories: set[str]) -> Literal["LEASE", "MAINTE
 def _expense_total(expense: ReimbursementExpense) -> Decimal:
     """The reviewed expense's total as the Reimbursements screen shows it."""
     return tax_on(expense.amount, expense.tax_treatment, expense.tax_rate)[1]
+
+
+def issue_blockers(
+    session: Session,
+    invoice: Invoice,
+    categories: set[str],
+    contract: TenantOccupancy | None,
+    details: dict[str, Any] | None,
+    tenant_id: uuid.UUID | None = None,
+) -> list[str]:
+    """Everything that stops ``invoice`` being issued, for a saved invoice and for a preview
+    alike (``tenant_id`` for one that is not saved yet). Nothing is filled in."""
+    out = issue_problems(session, invoice, categories, contract, details)
+    # Every issued invoice carries the seller's uploaded signature, and only that image
+    # (owner request of 3 Dec 2026): never issued unsigned, never with a typed stand-in.
+    if details is None:
+        if NO_SELLER_TO_ISSUE not in out:
+            out.append(NO_SELLER_TO_ISSUE)
+    else:
+        # 22 Dec 2026: the issuer's name, address and bank account, with or without GST.
+        out += seller_problems(details["seller"])
+        if seller_signature(session, invoice, tenant_id) is None:
+            out.append(NO_SIGNATURE)
+    # 14 Dec 2026: a verified issuer allowed for the property, and allocations that can
+    # be shared out.
+    property_id, _ = invoice_place(session, invoice)
+    out += issuer_problems(session, resolve_issuer(session, invoice, tenant_id), property_id)
+    out += allocation_problems(session, invoice)
+    return list(dict.fromkeys(out))
+
+
+def open_expenses(
+    session: Session, contract_ids: list[uuid.UUID], currency: str
+) -> list[LineSuggestion]:
+    """The contracts' reviewed expenses not yet on an invoice: the approved additional
+    charges, each at its reviewed total."""
+    taken = select(InvoiceLine.expense_id).where(
+        InvoiceLine.expense_id.is_not(None), InvoiceLine.expense_released.is_(False)
+    )
+    types = dict(
+        session.execute(select(ReimbursementExpenseType.id, ReimbursementExpenseType.name)).all()
+    )
+    return [
+        LineSuggestion(
+            category=ChargeCategory.REIMBURSEMENT_FEE,
+            description=f"{types.get(expense.expense_type_id, 'Reimbursement')}, "
+            f"{expense.period_start:%d %b %Y} to {expense.period_end:%d %b %Y}",
+            amount=_expense_total(expense),
+            expense_id=expense.id,
+            source="Reviewed expense (amount and its agreed tax)",
+        )
+        for expense in session.scalars(
+            select(ReimbursementExpense)
+            .where(
+                ReimbursementExpense.contract_id.in_(contract_ids),
+                ReimbursementExpense.status == ReimbursementStatus.REVIEWED,
+                ReimbursementExpense.currency == currency,
+                ReimbursementExpense.id.not_in(taken),
+            )
+            .order_by(ReimbursementExpense.period_start, ReimbursementExpense.id)
+        )
+    ]
 
 
 class InvoiceService:
@@ -286,7 +349,11 @@ class InvoiceService:
                     contract_reference=contracts.get(i.contract_id) if i.contract_id else None,
                     booking_id=i.booking_id,
                     booking_reference=bookings.get(i.booking_id) if i.booking_id else None,
-                    automatic="BOOKING" if i.booking_id else "MONTHLY" if i.auto_key else None,
+                    automatic="BOOKING"
+                    if i.booking_id
+                    else "MONTHLY"
+                    if i.auto_key and not i.generated_by_admin
+                    else None,
                     purpose=_purpose(i, {line.category for line in lines[i.id]}),
                     status=i.status,
                     payment_state=state,
@@ -390,8 +457,7 @@ class InvoiceService:
         return read
 
     def _problems(self, invoice: Invoice) -> list[str]:
-        details = invoice_details(self.session, invoice)
-        out = issue_problems(
+        return issue_blockers(
             self.session,
             invoice,
             set(
@@ -400,21 +466,8 @@ class InvoiceService:
                 )
             ),
             self.session.get(TenantOccupancy, invoice.contract_id) if invoice.contract_id else None,
-            details,
+            invoice_details(self.session, invoice),
         )
-        # Every issued invoice carries the seller's uploaded signature, and only that image
-        # (owner request of 3 Dec 2026): never issued unsigned, never with a typed stand-in.
-        if details is None:
-            if NO_SELLER_TO_ISSUE not in out:
-                out.append(NO_SELLER_TO_ISSUE)
-        elif seller_signature(self.session, invoice) is None:
-            out.append(NO_SIGNATURE)
-        # 14 Dec 2026: a verified issuer allowed for the property, and allocations that can
-        # be shared out.
-        property_id, _ = invoice_place(self.session, invoice)
-        out += issuer_problems(self.session, resolve_issuer(self.session, invoice), property_id)
-        out += allocation_problems(self.session, invoice)
-        return out
 
     def pdf(
         self, invoice_id: uuid.UUID, storage: Callable[[], ObjectStorage] | None = None
@@ -437,18 +490,36 @@ class InvoiceService:
                 )
             except StorageError as exc:
                 raise ConflictError("The original PDF could not be read. Try again later.") from exc
-        signature = None
+        name = invoice.invoice_number or invoice.reference
+        # An issued invoice is served exactly as it was saved when issued (22 Dec 2026).
+        if invoice.status == InvoiceStatus.ISSUED and invoice.issued_pdf_path:
+            return name, self._stored(storage, invoice.issued_pdf_path, "saved PDF")
+        return name, self._render(invoice, storage)
+
+    def _stored(self, storage: Callable[[], ObjectStorage] | None, path: str, what: str) -> bytes:
+        try:
+            if storage is None:
+                raise StorageError("File storage is not configured.")
+            return storage().get(path)
+        except StorageError as exc:
+            raise ConflictError(
+                f"The {what} of this invoice could not be read. Try again later."
+            ) from exc
+
+    def _render(self, invoice: Invoice, storage: Callable[[], ObjectStorage] | None) -> bytes:
+        """The PDF drawn from the invoice: an issued (or cancelled) one from what was kept
+        when it was issued, a draft from the issuer's profile now."""
+        signature = logo = None
         if invoice.seller_signature_path and invoice.status == InvoiceStatus.ISSUED:
-            try:
-                if storage is None:
-                    raise StorageError("File storage is not configured.")
-                signature = storage().get(invoice.seller_signature_path)
-            except StorageError as exc:
-                raise ConflictError(
-                    "The signature on this invoice could not be read. Try again later."
-                ) from exc
-        data = invoice_pdf(self.session, invoice, self._reads([invoice])[0], signature)
-        return invoice.invoice_number or invoice.reference, data
+            signature = self._stored(storage, invoice.seller_signature_path, "signature")
+        if invoice.status == InvoiceStatus.DRAFT:
+            issuer = resolve_issuer(self.session, invoice)
+            logo_path = issuer.logo_path if issuer else None
+            if logo_path and storage is not None:  # a draft is still shown without it
+                logo = self._stored(storage, logo_path, "logo")
+        elif invoice.seller_logo_path:
+            logo = self._stored(storage, invoice.seller_logo_path, "logo")
+        return invoice_pdf(self.session, invoice, self._reads([invoice])[0], signature, logo)
 
     def create(self, values: dict[str, Any]) -> InvoiceRead:
         account, tenant = self._account(values["account_id"])
@@ -732,37 +803,14 @@ class InvoiceService:
                 )
             )
         )
-        taken = select(InvoiceLine.expense_id).where(
-            InvoiceLine.expense_id.is_not(None), InvoiceLine.expense_released.is_(False)
-        )
-        types = dict(
-            self.session.execute(
-                select(ReimbursementExpenseType.id, ReimbursementExpenseType.name)
-            ).all()
-        )
-        for expense in self.session.scalars(
-            select(ReimbursementExpense)
-            .where(
-                ReimbursementExpense.contract_id.in_(contract_ids),
-                ReimbursementExpense.status == ReimbursementStatus.REVIEWED,
-                ReimbursementExpense.currency == invoice.currency,
-                ReimbursementExpense.id.not_in(taken),
-            )
-            .order_by(ReimbursementExpense.period_start, ReimbursementExpense.id)
-        ):
-            out.append(
-                LineSuggestion(
-                    category=ChargeCategory.REIMBURSEMENT_FEE,
-                    description=f"{types.get(expense.expense_type_id, 'Reimbursement')}, "
-                    f"{expense.period_start:%d %b %Y} to {expense.period_end:%d %b %Y}",
-                    amount=_expense_total(expense),
-                    expense_id=expense.id,
-                    source="Reviewed expense (amount and its agreed tax)",
-                )
-            )
+        out += open_expenses(self.session, contract_ids, invoice.currency)
         return out
 
-    def issue(self, invoice_id: uuid.UUID) -> InvoiceRead:
+    def issue(
+        self, invoice_id: uuid.UUID, storage: Callable[[], ObjectStorage] | None = None
+    ) -> InvoiceRead:
+        """Issue a draft (the admin's approval), with the issuer's details, signature and
+        logo kept as they are now, and its PDF saved. Never emails it."""
         invoice = self._invoice(invoice_id, lock=True)
         self._draft(invoice)
         totals, _, _ = self._sums([invoice.id])
@@ -789,7 +837,9 @@ class InvoiceService:
         invoice.issued_by = self.actor.id
         invoice.issued_details = details
         invoice.seller_signature_path = signature
-        invoice.issuer_profile_id = resolve_issuer(self.session, invoice).id  # type: ignore[union-attr]
+        issuer = resolve_issuer(self.session, invoice)
+        invoice.issuer_profile_id = issuer.id  # type: ignore[union-attr]
+        invoice.seller_logo_path = issuer.logo_path if issuer else None
         parts = invoice_totals(
             list(
                 self.session.scalars(
@@ -808,8 +858,34 @@ class InvoiceService:
             + (f" as {invoice.invoice_number}" if invoice.invoice_number else "")
             + f": {invoice.currency} {totals[invoice.id]}.",
         )
-        commit(self.session)
+        flush(self.session)
+        saved = self._save_pdf(invoice, storage)
+        try:
+            commit(self.session)
+        except BaseException:
+            if saved is not None:
+                storage().delete(saved)  # type: ignore[misc]
+            raise
         return self.get(invoice.id)
+
+    def _save_pdf(
+        self, invoice: Invoice, storage: Callable[[], ObjectStorage] | None
+    ) -> str | None:
+        """Draw the issued invoice and keep the file, so it is always served as issued.
+        Without file storage (never on a server) nothing is saved and it is drawn again."""
+        if storage is None:
+            return None
+        data = self._render(invoice, storage)
+        path = f"invoices/{invoice.id}/issued-{uuid.uuid4().hex}.pdf"
+        try:
+            storage().put(path, data, "application/pdf")
+        except StorageError as exc:
+            self.session.rollback()
+            raise ConflictError(
+                "The invoice PDF could not be saved, so it was not issued. Try again."
+            ) from exc
+        invoice.issued_pdf_path = path
+        return path
 
     def cancel(self, invoice_id: uuid.UUID, reason: str) -> InvoiceRead:
         invoice = self._invoice(invoice_id, lock=True)

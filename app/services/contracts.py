@@ -100,6 +100,8 @@ CATEGORY_FIELDS = (
     "billing_frequency",
     "gst_treatment",
     "gst_rate",
+    "escalation_percent",
+    "escalation_interval_months",
 )
 # Terms an addendum changes once the agreement is signed (LC-3).
 TERM_FIELDS = (
@@ -108,6 +110,8 @@ TERM_FIELDS = (
     "billing_frequency",
     "gst_treatment",
     "gst_rate",
+    "escalation_percent",
+    "escalation_interval_months",
     "security_deposit",
     "terms",
     "lock_in_period",
@@ -121,6 +125,8 @@ TERM_FIELDS = (
     "vehicle_registration",
 )
 FIELD_LABEL = {
+    "escalation_percent": "rent escalation",
+    "escalation_interval_months": "escalation interval",
     "expected_headcount": "expected headcount",
     "occupants": "number of occupants",
     "government_department": "government department",
@@ -139,6 +145,14 @@ def check_gst(treatment: str | None, rate: Decimal | None) -> None:
         raise BadRequestError("Enter the GST rate, or choose a treatment without GST.")
     if not taxed and rate is not None:
         raise BadRequestError("A GST rate needs GST to be included in, or added to, the price.")
+
+
+def check_escalation(contract: TenantOccupancy) -> None:
+    """An agreed escalation needs both its percentage and how often it applies."""
+    if (contract.escalation_percent is None) != (contract.escalation_interval_months is None):
+        raise BadRequestError(
+            "Enter both the escalation percentage and how many months apart it applies, or neither."
+        )
 
 
 def agreed_gst(treatment: str | None, rate: Any) -> dict[str, Any]:
@@ -391,6 +405,7 @@ class ContractService:
             created_by=self.actor.id if self.actor else None,
         )
         check_gst(contract.gst_treatment, contract.gst_rate)
+        check_escalation(contract)
         self._check_category(contract)
         self.session.add(contract)
         flush(self.session)
@@ -555,6 +570,7 @@ class ContractService:
             for field, value in shared.items():
                 setattr(member, field, value)
             check_gst(member.gst_treatment, member.gst_rate)
+            check_escalation(member)
             self._check_category(member)
         self._check_order(contract)
         if dates and self._is_holding(contract):
@@ -954,6 +970,7 @@ class ContractService:
         )
         self._check_order(contract)
         check_gst(contract.gst_treatment, contract.gst_rate)
+        check_escalation(contract)
         self._check_category(contract)
         self.session.add(contract)
         flush(self.session)
@@ -1413,6 +1430,8 @@ class ContractService:
                     billing_frequency=c.billing_frequency,
                     gst_treatment=c.gst_treatment,
                     gst_rate=c.gst_rate,
+                    escalation_percent=c.escalation_percent,
+                    escalation_interval_months=c.escalation_interval_months,
                     booking_id=c.booking_id,
                     missing_for_approval=self._missing(c) if c.status == "PENDING" else [],
                 )

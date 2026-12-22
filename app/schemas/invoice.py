@@ -552,3 +552,109 @@ class BillingRow(ReadSchema):
     overdue_count: int = 0
     overdue_amount: Decimal = Decimal(0)
     unclassified: bool = False
+
+
+# --- invoice generation from a contract (22 Dec 2026) -------------------------------------
+
+
+class InvoiceGenerate(InputSchema):
+    """One invoice for one contract, fee and billing period, worked out as the automatic
+    drafts are."""
+
+    contract_id: uuid.UUID
+    category: Literal["RENT", "MAINTENANCE", "ADDITIONAL"] = Field(
+        description="RENT (Space Fee), MAINTENANCE, or ADDITIONAL: the contract's reviewed "
+        "expenses not invoiced yet."
+    )
+    period_on: date | None = Field(
+        default=None, description="Any day of the billing period. Empty: today."
+    )
+    issuer_profile_id: uuid.UUID | None = Field(
+        default=None,
+        description="The company that issues it, one allowed for the property. Empty: the "
+        "space's default issuer, else the property's company.",
+    )
+    invoice_date: date | None = Field(default=None, description="Empty: today.")
+
+
+class IssuerDetails(ReadSchema):
+    """Everything printed about the issuer, from its company profile."""
+
+    id: uuid.UUID
+    legal_name: str
+    entity_type: str
+    verification_status: str
+    gstin: str | None
+    pan: str | None
+    registered_address: str | None
+    phone: str | None
+    email: str | None
+    bank_name: str | None
+    bank_account_name: str | None
+    bank_account_number: str | None
+    bank_ifsc: str | None
+    bank_branch: str | None
+    upi_id: str | None
+    signatory_name: str | None
+    signatory_designation: str | None
+    lease_sac_code: str | None
+    maintenance_sac_code: str | None
+    has_logo: bool
+    has_signature: bool
+
+
+class IssuerChoice(ReadSchema):
+    id: uuid.UUID
+    legal_name: str
+    verification_status: str
+
+
+class GeneratedLine(ReadSchema):
+    category: ChargeCategory
+    description: str
+    amount: Decimal
+    source: str
+
+
+class InvoicePreview(ReadSchema):
+    """What the invoice would be. Nothing is saved."""
+
+    contract_id: uuid.UUID
+    contract_reference: str
+    contract_status: str
+    contract_start: date
+    contract_end: date | None
+    billing_frequency: str | None
+    escalation_percent: Decimal | None
+    escalation_interval_months: int | None
+    property_id: uuid.UUID
+    property_name: str
+    place: str | None = Field(description="Property and spaces, as printed.")
+    tenant_id: uuid.UUID
+    tenant_name: str
+    tenant_company: str | None
+    tenant_address: str | None
+    tenant_gstin: str | None
+    category: str
+    period_start: date | None
+    period_end: date | None
+    months: int | None
+    invoice_date: date
+    due_date: date | None
+    currency: str
+    monthly_amount: Decimal | None = Field(description="Per month, after any escalation.")
+    lines: list[GeneratedLine]
+    gst_treatment: TaxTreatment | None
+    gst_rate: Decimal | None
+    taxable: Decimal
+    cgst: Decimal
+    sgst: Decimal
+    round_off: Decimal
+    total: Decimal
+    total_in_words: str | None
+    issuer: IssuerDetails | None
+    issuers: list[IssuerChoice] = Field(description="Companies allowed to invoice for it.")
+    notes: list[str]
+    issue_problems: list[str] = Field(description="What stops it being issued once drafted.")
+    blocked: str | None = Field(description="Why no draft can be made; empty when it can.")
+    existing_invoice: str | None = Field(description="The invoice already made for it.")

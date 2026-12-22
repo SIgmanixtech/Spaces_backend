@@ -88,6 +88,20 @@ class CategoryFields(InputSchema):
         decimal_places=2,
         description="Required when GST is INCLUDED or ADDITIONAL, and only then.",
     )
+    escalation_percent: Decimal | None = Field(
+        default=None,
+        gt=0,
+        le=100,
+        max_digits=5,
+        decimal_places=2,
+        description="Agreed rent escalation, compounding. With escalation_interval_months.",
+    )
+    escalation_interval_months: int | None = Field(
+        default=None,
+        ge=1,
+        le=120,
+        description="Months between escalations, counted from the start date (12: yearly).",
+    )
 
 
 class ContractCreate(CategoryFields):
@@ -153,6 +167,10 @@ class ContractUpdate(UpdateSchema):
     billing_frequency: BillingFrequency | None = None
     gst_treatment: TaxTreatment | None = None
     gst_rate: Decimal | None = Field(default=None, ge=0, le=100, max_digits=5, decimal_places=2)
+    escalation_percent: Decimal | None = Field(
+        default=None, gt=0, le=100, max_digits=5, decimal_places=2
+    )
+    escalation_interval_months: int | None = Field(default=None, ge=1, le=120)
 
 
 class ContractCancel(InputSchema):
@@ -324,6 +342,8 @@ class ContractRead(ReadSchema):
     billing_frequency: BillingFrequency | None = None
     gst_treatment: TaxTreatment | None = None
     gst_rate: Decimal | None = None
+    escalation_percent: Decimal | None = None
+    escalation_interval_months: int | None = None
     booking_id: uuid.UUID | None = None
     missing_for_approval: list[str] = Field(
         default_factory=list,

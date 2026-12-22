@@ -86,6 +86,7 @@ class Invoice(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         ),
         CheckConstraint("invoice_number IS NULL OR status <> 'DRAFT'", name="number_once_issued"),
         CheckConstraint("origin IN ('APP', 'HISTORICAL')", name="origin_valid"),
+        CheckConstraint("issued_pdf_path IS NULL OR status <> 'DRAFT'", name="pdf_once_issued"),
         CheckConstraint(
             "origin <> 'HISTORICAL' OR (status <> 'DRAFT' AND invoice_number IS NOT NULL"
             " AND auto_key IS NULL AND booking_id IS NULL)",
@@ -133,6 +134,14 @@ class Invoice(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     gst_rate: Mapped[Decimal | None] = mapped_column(Numeric(5, 2))
     # The seller's signature image as it was when issued.
     seller_signature_path: Mapped[str | None] = mapped_column(String(500))
+    # The seller's logo as it was when issued, and the PDF saved then (migration 0042).
+    seller_logo_path: Mapped[str | None] = mapped_column(String(500))
+    issued_pdf_path: Mapped[str | None] = mapped_column(String(500))
+    # Made by an admin with "Generate from contract": it has a period key like the automatic
+    # drafts (so neither makes the same period twice) but is not shown as automatic.
+    generated_by_admin: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("false")
+    )
     # Seller, buyer and property as printed, kept when the invoice is issued.
     issued_details: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
     status: Mapped[str] = mapped_column(

@@ -25,7 +25,9 @@ from app.schemas.invoice import (
     DepositRow,
     InvoiceCreate,
     InvoiceEmailResult,
+    InvoiceGenerate,
     InvoiceLines,
+    InvoicePreview,
     InvoiceRead,
     InvoiceSplit,
     InvoiceUpdate,
@@ -54,6 +56,7 @@ from app.services.email import configured as email_configured
 from app.services.invoice_cleanup import InvoiceCleanup
 from app.services.invoice_drafts import MonthlyDrafts
 from app.services.invoice_emails import email_invoice
+from app.services.invoice_generation import InvoiceGeneration
 from app.services.invoices import InvoiceService
 from app.services.payments import LINK_SECONDS, PROOF_MAX_BYTES, PaymentService
 
@@ -99,6 +102,33 @@ def list_invoices(
 )
 def create_invoice(admin: CurrentAdmin, session: DbSession, body: InvoiceCreate) -> InvoiceRead:
     return InvoiceService(session, admin).create(body.model_dump())
+
+
+@router.post(
+    "/invoices/generate/preview",
+    response_model=InvoicePreview,
+    responses={**NOT_FOUND, **STEP},
+    summary="Work out an invoice from a contract, without saving it",
+)
+def preview_generated_invoice(
+    admin: CurrentAdmin, session: DbSession, body: InvoiceGenerate
+) -> InvoicePreview:
+    """The amounts, GST, total and the issuer's full details, as the draft would have them,
+    and what would stop it being issued. Saves nothing."""
+    return InvoiceGeneration(session, admin).preview(body)
+
+
+@router.post(
+    "/invoices/generate",
+    response_model=InvoiceRead,
+    status_code=201,
+    responses={**NOT_FOUND, **STEP},
+    summary="Make the draft invoice for a contract, fee and billing period",
+)
+def generate_invoice(admin: CurrentAdmin, session: DbSession, body: InvoiceGenerate) -> InvoiceRead:
+    """Worked out as the automatic drafts are; a period's fee is drafted once. Never
+    issued or emailed: an admin issues it."""
+    return InvoiceGeneration(session, admin).create(body)
 
 
 @router.post(
@@ -325,9 +355,12 @@ def suggestions(
     responses={**NOT_FOUND, **STEP},
     summary="Issue a draft invoice",
 )
-def issue_invoice(admin: CurrentAdmin, session: DbSession, invoice_id: uuid.UUID) -> InvoiceRead:
-    """Never emails it (14 Dec 2026): an admin sends it with /email."""
-    return InvoiceService(session, admin).issue(invoice_id)
+def issue_invoice(
+    admin: CurrentAdmin, session: DbSession, storage: StorageFactory, invoice_id: uuid.UUID
+) -> InvoiceRead:
+    """The admin's approval. Saves its PDF; never emails it (14 Dec 2026): an admin sends it
+    with /email."""
+    return InvoiceService(session, admin).issue(invoice_id, storage)
 
 
 @router.post(

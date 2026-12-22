@@ -35,7 +35,7 @@ import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import and_, exists, func, or_, select, update
@@ -82,6 +82,11 @@ def _log(
         property_id=None,
         message=message,
     )
+
+
+def account_of(session: Session, tenant_id: uuid.UUID) -> uuid.UUID | None:
+    """The tenant's account, if it has one. Never opens one."""
+    return session.scalar(select(Account.id).where(Account.tenant_id == tenant_id))
 
 
 def open_account(
@@ -445,34 +450,14 @@ class MonthlyDrafts:
 
     def _contract(self, key: uuid.UUID, on: date, result: MonthlyDraftsResult) -> None:
         # Locked and read again: two runs take turns, and see what the first one made.
-        rows = list(
-            self.session.scalars(
-                select(TenantOccupancy)
-                .where(func.coalesce(TenantOccupancy.group_id, TenantOccupancy.id) == key)
-                .order_by(TenantOccupancy.reference)
-                .with_for_update()
-                .execution_options(populate_existing=True)
-            )
-        )
-        agreed = [c for c in rows if c.status in (ContractStatus.ACTIVE, ContractStatus.TERMINATED)]
-        if not agreed:
+        period = contract_period(self.session, key, on, lock=True)
+        if period is None:
             return
-        # Every seat has the same frequency; an active one has the current one.
-        current = next((c for c in agreed if c.status == ContractStatus.ACTIVE), agreed[0])
-        months = PERIOD_MONTHS[current.billing_frequency]
-        start, end = contract_month(min(c.start_date for c in agreed), on, months)
-        members = [
-            c
-            for c in rows
-            if c.status == ContractStatus.ACTIVE
-            and c.start_date <= end
-            and (c.end_date is None or c.end_date >= start)
-        ]
         if not any(
-            c.start_date <= on and (c.end_date is None or c.end_date >= on) for c in members
+            c.start_date <= on and (c.end_date is None or c.end_date >= on) for c in period.members
         ):
             return  # ended, or changed, since the list was read
-        first = members[0]
+        first = period.members[0]
 
         def skip(reason: str) -> None:
             tenant = self.session.scalar(select(Tenant.name).where(Tenant.id == first.tenant_id))
@@ -482,120 +467,270 @@ class MonthlyDrafts:
                 )
             )
 
-        rents = [c.monthly_rent for c in members if c.monthly_rent is not None]
-        rent = sum(rents, Decimal(0)) if len(rents) == len(members) else Decimal(0)
-        maintenance = agreed_maintenance(members)
-        for kind, monthly in ((LEASE, rent), (MAINTENANCE, maintenance)):
-            if kind is MAINTENANCE and monthly <= 0:
+        for kind in (LEASE, MAINTENANCE):
+            if kind is MAINTENANCE and agreed_maintenance(period.members) <= 0:
                 continue  # none agreed
-            reason = self._draft(
-                kind, monthly, maintenance, key, rows, members, start, end, months, result
-            )
+            reason = self._draft(kind, period, result)
             if reason:
                 skip(f"{kind.label}: {reason}")
 
-    def _draft(
-        self,
-        kind: Kind,
-        monthly: Decimal,
-        maintenance: Decimal,
-        key: uuid.UUID,
-        rows: list[TenantOccupancy],
-        members: list[TenantOccupancy],
-        start: date,
-        end: date,
-        months: int,
-        result: MonthlyDraftsResult,
-    ) -> str | None:
+    def _draft(self, kind: Kind, period: ContractPeriod, result: MonthlyDraftsResult) -> str | None:
         """One of the contract's drafts, or why it was not made."""
-        first = members[0]
-        dates = f"{start:%d %b %Y} to {end:%d %b %Y}"
-        auto_key = f"{kind.key}:{key}:{start.isoformat()}"
-        made = self.session.scalar(select(Invoice).where(Invoice.auto_key == auto_key))
+        made = self.session.scalar(select(Invoice).where(Invoice.auto_key == period.auto_key(kind)))
         if made is not None:
             if made.status != InvoiceStatus.CANCELLED:
                 result.already_drafted += 1
                 return None
             return (
-                f"{made.reference} for {dates} was cancelled, so it is not drafted again. "
-                "Use New invoice if it is still needed."
+                f"{made.reference} for {period.dates} was cancelled, so it is not drafted "
+                "again. Use New invoice if it is still needed."
             )
-        if monthly <= 0:
-            return "it has no agreed monthly rent."
-        if len({c.currency for c in members}) > 1:
-            return "its seats use different currencies."
-        account_id = open_account(
-            self.session, self.actor, first.tenant_id, f"contract {first.reference} is active."
+        first = period.members[0]
+        plan = plan_draft(self.session, kind, period, account_of(self.session, first.tenant_id))
+        if isinstance(plan, str):
+            return plan
+        plan.notes.insert(
+            0, f"Made automatically for contract {first.reference}. Check it, then issue."
         )
-        ids = [c.id for c in rows]
-        other = _may_charge(self.session, account_id, ids, start, end, kind)
-        if other is not None:
-            return f"{other.reference} may already charge for {dates}."
-
-        amount = monthly * months
-        times = f" ({months} months at {first.currency} {monthly})" if months > 1 else ""
-        notes = [f"Made automatically for contract {first.reference}. Check it, then issue."]
-        whole = all(
-            c.start_date <= start and (c.end_date is None or c.end_date >= end) for c in members
-        )
-        lines: list[Line] = []
-        if whole:
-            what = charge_description(self.session, kind, members)
-            lines.append((kind.category, what, amount))
-            seats = f", {len(members)} spaces together" if len(members) > 1 else ""
-            notes.append(f"The amount is the contract's agreed amount for {dates}{times}{seats}.")
-        else:
-            period = "month" if months == 1 else f"{months}-month period"
-            notes.append(
-                f"The contract covers only part of this {period}, and there is no rule for "
-                f"that, so no amount was added. The full amount is {first.currency} {amount}. "
-                "Enter the agreed amount."
-            )
-        if kind is MAINTENANCE:
-            notes.append("The rent has its own invoice.")
-        elif maintenance > 0:
-            notes.append("Maintenance has its own invoice. Check the rent does not include it.")
-        else:
-            notes.append("Check whether the rent already includes maintenance.")
-            last = last_maintenance(self.session, ids, start, first.currency)
-            if last is not None:
-                notes.append(
-                    f"{last[0]} also charged {first.currency} {last[1]} for maintenance, but "
-                    "the contract has no maintenance charge. Add one, or add the suggestion if "
-                    "it applies."
-                )
-        treatment, rate = contract_gst(first)
-        if has_gst(treatment):
-            how = "includes" if treatment == TaxTreatment.INCLUDED else "adds"
-            notes.append(f"As on the contract, this {how} {rate}% GST, shown as CGST and SGST.")
-        elif treatment is None:
-            notes.append("The contract does not say whether GST applies, so there is none here.")
-        today = business_today()
-        due = agreed_due_date(start, first.payment_due_day)
-        if first.payment_due_day is not None and due is None:
-            notes.append("This period's agreed due date has passed. Enter a due date.")
-        invoice = Invoice(
-            account_id=account_id,
-            contract_id=first.id,
-            auto_key=auto_key,
-            invoice_date=today,
-            due_date=due,
-            period_start=start,
-            period_end=end,
-            currency=first.currency,
-            gst_treatment=treatment,
-            gst_rate=rate,
-            notes=" ".join(notes),
-        )
-        _add(
+        invoice = save_plan(
             self.session,
             self.actor,
-            invoice,
-            lines,
-            f"automatically for contract {first.reference}, {kind.label}, {dates}",
+            plan,
+            business_today(),
+            f"automatically for contract {first.reference}, {kind.label}, {period.dates}",
         )
         result.created.append(invoice.reference)
         return None
+
+
+@dataclass
+class ContractPeriod:
+    """A contract (or seat group) and one of its billing periods."""
+
+    key: uuid.UUID
+    rows: list[TenantOccupancy]
+    members: list[TenantOccupancy]
+    start: date
+    end: date
+    months: int
+
+    @property
+    def dates(self) -> str:
+        return f"{self.start:%d %b %Y} to {self.end:%d %b %Y}"
+
+    def auto_key(self, kind: Kind) -> str:
+        """Unique even once cancelled: a period's fee is drafted once, automatically or by
+        hand."""
+        return f"{kind.key}:{self.key}:{self.start.isoformat()}"
+
+
+def contract_period(
+    session: Session, key: uuid.UUID, on: date, *, lock: bool = False
+) -> ContractPeriod | None:
+    """The billing period of the contract (or seat group ``key``) that includes ``on``, with
+    the active seats in it; None when none is active then. Periods run from the first
+    start date, 1, 3, 6 or 12 months long as the contract's billing frequency says."""
+    query = (
+        select(TenantOccupancy)
+        .where(func.coalesce(TenantOccupancy.group_id, TenantOccupancy.id) == key)
+        .order_by(TenantOccupancy.reference)
+    )
+    if lock:
+        query = query.with_for_update().execution_options(populate_existing=True)
+    rows = list(session.scalars(query))
+    agreed = [c for c in rows if c.status in (ContractStatus.ACTIVE, ContractStatus.TERMINATED)]
+    if not agreed:
+        return None
+    # Every seat has the same frequency; an active one has the current one.
+    current = next((c for c in agreed if c.status == ContractStatus.ACTIVE), agreed[0])
+    months = PERIOD_MONTHS[current.billing_frequency]
+    start, end = contract_month(min(c.start_date for c in agreed), on, months)
+    members = [
+        c
+        for c in rows
+        if c.status == ContractStatus.ACTIVE
+        and c.start_date <= end
+        and (c.end_date is None or c.end_date >= start)
+    ]
+    if not members:
+        return None
+    return ContractPeriod(key, rows, members, start, end, months)
+
+
+def escalations(contract: TenantOccupancy, day: date) -> int:
+    """How many times the contract's rent has escalated by ``day``: once every interval,
+    counted from its start date. 0 without an agreed escalation."""
+    interval = contract.escalation_interval_months
+    if contract.escalation_percent is None or not interval or day < contract.start_date:
+        return 0
+    start = contract.start_date
+    months = (day.year - start.year) * 12 + day.month - start.month
+    if add_months(start, months) > day:
+        months -= 1
+    return months // interval
+
+
+def escalated(amount: Decimal, percent: Decimal, times: int) -> Decimal:
+    """``amount`` raised by ``percent`` ``times`` times, each on the amount before it
+    (compounding), rounded to the paisa each time as a rent schedule would print it."""
+    for _ in range(times):
+        amount = (amount * (100 + percent) / 100).quantize(CENT, ROUND_HALF_UP)
+    return amount
+
+
+@dataclass(frozen=True)
+class AgreedRent:
+    monthly: Decimal | None  # per month for every seat together; None: a seat has no rent
+    notes: list[str]
+    escalates_on: date | None  # an escalation that takes effect inside the period
+
+
+def agreed_rent(members: Sequence[TenantOccupancy], start: date, end: date) -> AgreedRent:
+    """The agreed monthly rent for the period, with each seat's recorded escalation."""
+    if any(m.monthly_rent is None for m in members):
+        return AgreedRent(None, [], None)
+    total, notes, inside = Decimal(0), [], None
+    for m in members:
+        times = escalations(m, start)
+        rent = escalated(m.monthly_rent, m.escalation_percent or Decimal(0), times)  # type: ignore[arg-type]
+        total += rent
+        if times:
+            notes.append(
+                f"{m.reference}: rent {m.currency} {m.monthly_rent} escalated {times} time(s) by "
+                f"{m.escalation_percent}% (every {m.escalation_interval_months} months from "
+                f"{m.start_date:%d %b %Y}), now {m.currency} {rent} a month."
+            )
+        if escalations(m, end) != times:
+            day = add_months(m.start_date, (times + 1) * m.escalation_interval_months)  # type: ignore[operator]
+            inside = min(inside, day) if inside else day
+    return AgreedRent(total, notes, inside)
+
+
+@dataclass
+class DraftPlan:
+    """What a contract's draft for one fee and period would be: worked out the same way for
+    the automatic drafts and for an admin's generated invoice. Nothing is saved."""
+
+    kind: Kind
+    period: ContractPeriod
+    monthly: Decimal
+    lines: list[Line]
+    notes: list[str]
+    gst_treatment: str | None
+    gst_rate: Decimal | None
+    due_date: date | None
+
+    @property
+    def amount(self) -> Decimal | None:
+        return sum((x[2] for x in self.lines), Decimal(0)) if self.lines else None
+
+
+def plan_draft(
+    session: Session, kind: Kind, period: ContractPeriod, account_id: uuid.UUID | None
+) -> DraftPlan | str:
+    """The draft for ``kind`` in ``period``, or why there can be none. ``account_id`` is the
+    tenant's account, to find another invoice that may already charge the period (None:
+    the tenant has no account, so there is none)."""
+    members, start, end, months = period.members, period.start, period.end, period.months
+    first = members[0]
+    dates = period.dates
+    rent = agreed_rent(members, start, end)
+    monthly = (rent.monthly or Decimal(0)) if kind is LEASE else agreed_maintenance(members)
+    if kind is LEASE and monthly <= 0:
+        return "it has no agreed monthly rent."
+    if kind is MAINTENANCE and monthly <= 0:
+        return "it has no agreed maintenance charge."
+    if len({c.currency for c in members}) > 1:
+        return "its seats use different currencies."
+    if account_id is not None:
+        ids = [c.id for c in period.rows]
+        other = _may_charge(session, account_id, ids, start, end, kind)
+        if other is not None:
+            return f"{other.reference} may already charge for {dates}."
+
+    amount = monthly * months
+    times = f" ({months} months at {first.currency} {monthly})" if months > 1 else ""
+    notes: list[str] = []
+    whole = all(
+        c.start_date <= start and (c.end_date is None or c.end_date >= end) for c in members
+    )
+    lines: list[Line] = []
+    if kind is LEASE and rent.escalates_on is not None:
+        notes.append(
+            f"The rent escalates on {rent.escalates_on:%d %b %Y}, inside this period, and there "
+            "is no rule for splitting it, so no amount was added. Enter the agreed amount."
+        )
+    elif whole:
+        what = charge_description(session, kind, members)
+        lines.append((kind.category, what, amount))
+        seats = f", {len(members)} spaces together" if len(members) > 1 else ""
+        notes.append(f"The amount is the contract's agreed amount for {dates}{times}{seats}.")
+    else:
+        span = "month" if months == 1 else f"{months}-month period"
+        notes.append(
+            f"The contract covers only part of this {span}, and there is no rule for "
+            f"that, so no amount was added. The full amount is {first.currency} {amount}. "
+            "Enter the agreed amount."
+        )
+    if kind is LEASE:
+        notes += rent.notes
+    maintenance = agreed_maintenance(members)
+    if kind is MAINTENANCE:
+        notes.append("The rent has its own invoice.")
+    elif maintenance > 0:
+        notes.append("Maintenance has its own invoice. Check the rent does not include it.")
+    else:
+        notes.append("Check whether the rent already includes maintenance.")
+        last = last_maintenance(session, [c.id for c in period.rows], start, first.currency)
+        if last is not None:
+            notes.append(
+                f"{last[0]} also charged {first.currency} {last[1]} for maintenance, but "
+                "the contract has no maintenance charge. Add one, or add the suggestion if "
+                "it applies."
+            )
+    treatment, rate = contract_gst(first)
+    if has_gst(treatment):
+        how = "includes" if treatment == TaxTreatment.INCLUDED else "adds"
+        notes.append(f"As on the contract, this {how} {rate}% GST, shown as CGST and SGST.")
+    elif treatment is None:
+        notes.append("The contract does not say whether GST applies, so there is none here.")
+    due = agreed_due_date(start, first.payment_due_day)
+    if first.payment_due_day is not None and due is None:
+        notes.append("This period's agreed due date has passed. Enter a due date.")
+    return DraftPlan(kind, period, monthly, lines, notes, treatment, rate, due)
+
+
+def save_plan(
+    session: Session,
+    actor: AppUser | None,
+    plan: DraftPlan,
+    invoice_date: date,
+    why: str,
+    issuer_profile_id: uuid.UUID | None = None,
+    by_admin: bool = False,
+) -> Invoice:
+    """The plan as a draft, opening the tenant's account if needed. Never commits, never
+    issues."""
+    period, first = plan.period, plan.period.members[0]
+    account_id = open_account(
+        session, actor, first.tenant_id, f"contract {first.reference} is active."
+    )
+    invoice = Invoice(
+        account_id=account_id,
+        contract_id=first.id,
+        auto_key=period.auto_key(plan.kind),
+        invoice_date=invoice_date,
+        due_date=plan.due_date if plan.due_date and plan.due_date >= invoice_date else None,
+        period_start=period.start,
+        period_end=period.end,
+        currency=first.currency,
+        gst_treatment=plan.gst_treatment,
+        gst_rate=plan.gst_rate,
+        issuer_profile_id=issuer_profile_id,
+        generated_by_admin=by_admin,
+        notes=" ".join(plan.notes),
+    )
+    return _add(session, actor, invoice, plan.lines, why)
 
 
 def run_monthly_drafts() -> MonthlyDraftsResult:
