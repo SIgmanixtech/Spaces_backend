@@ -172,6 +172,21 @@ def put_profile_signature(
     return shown(profile, user)
 
 
+@router.put(
+    "/{profile_id}/signature/from/{source_id}",
+    response_model=CompanyProfileRead,
+    responses={**NOT_FOUND, 400: _error("The other profile has no signature image.")},
+    summary="Use another profile's signature image",
+)
+def share_profile_signature(
+    user: CanEditCompany, session: DbSession, profile_id: uuid.UUID, source_id: uuid.UUID
+) -> CompanyProfileRead:
+    """The same stored image as the other profile, printed on this profile's invoices from
+    now on. The other profile keeps its signature; each keeps its own signatory details."""
+    profile = CompanyProfileService(session, user).share_signature(profile_id, source_id)
+    return shown(profile, user)
+
+
 @router.delete(
     "/{profile_id}/signature",
     response_model=CompanyProfileRead,

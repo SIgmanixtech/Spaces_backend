@@ -221,8 +221,17 @@ class ContractService:
         space_id: uuid.UUID | None = None,
         status: str | None = None,
         completed: bool | None = None,
+        start_from: date | None = None,
+        start_to: date | None = None,
     ) -> tuple[list[ContractRead], int]:
+        """``start_from``/``start_to``: commencement on or after / on or before (24 Dec 2026)."""
+        if start_from and start_to and start_from > start_to:
+            raise BadRequestError("The start date must be on or before the end date.")
         statement = select(TenantOccupancy)
+        if start_from:
+            statement = statement.where(TenantOccupancy.start_date >= start_from)
+        if start_to:
+            statement = statement.where(TenantOccupancy.start_date <= start_to)
         if completed is not None:
             # BR-025, the same rule as client access: approved (ACTIVE) and signed.
             done = completed_contract_condition()

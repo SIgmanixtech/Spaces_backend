@@ -260,6 +260,31 @@ class CompanyProfileService:
             raise
         return self.get(profile.id)
 
+    def share_signature(self, profile_id: uuid.UUID, source_id: uuid.UUID) -> CompanyProfileRead:
+        """Print another profile's signature image on this profile's invoices from now on
+        (owner request of 24 Dec 2026). The same stored image is used, not a copy; signature
+        images are never deleted (see set_signature), so the source keeps its own. Only the
+        image is shared: each profile keeps its own authorised-signatory details. An image
+        of a signature, not a certified digital signature."""
+        if profile_id == source_id:
+            raise BadRequestError("Choose another profile's signature.")
+        source = self._get(source_id)
+        if source.signature_path is None:
+            raise BadRequestError(f'"{source.legal_name}" has no signature image to use.')
+        profile = self._get(profile_id)
+        replaced = profile.signature_path is not None
+        profile.signature_path = source.signature_path
+        profile.updated_by = self.actor.id
+        self._log(
+            "signature_replaced" if replaced else "signature_added",
+            profile,
+            f'Company profile "{profile.legal_name}": invoice signature '
+            f"{'replaced with' if replaced else 'set to'} the signature image of "
+            f'"{source.legal_name}". Invoices already issued are unchanged.',
+        )
+        commit(self.session)
+        return self.get(profile.id)
+
     def remove_signature(self, profile_id: uuid.UUID) -> CompanyProfileRead:
         profile = self._get(profile_id)
         if profile.signature_path is None:

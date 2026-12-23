@@ -56,6 +56,8 @@ def list_contracts(
             description="true: completed contracts (approved and signed, BR-025); false: the rest."
         ),
     ] = None,
+    start_from: Annotated[date | None, Query(description="Commencement on or after.")] = None,
+    start_to: Annotated[date | None, Query(description="Commencement on or before.")] = None,
 ) -> Page[ContractRead]:
     """Latest start first. Search matches the contract reference."""
     items, total = ContractService(session, admin).list(
@@ -65,6 +67,8 @@ def list_contracts(
         space_id=space_id,
         status=status,
         completed=completed,
+        start_from=start_from,
+        start_to=start_to,
     )
     return Page(items=items, total=total, page=query.page, page_size=query.page_size)
 

@@ -499,7 +499,10 @@ class PaymentService:
         method: PaymentMethod | None = None,
         paid_from: date | None = None,
         paid_to: date | None = None,
+        unplaced: bool = False,
     ) -> tuple[list[PaymentRead], int]:
+        """``unplaced``: only payments linked to no property, neither through their contract
+        nor through the invoices they are allocated to (24 Dec 2026)."""
         if paid_from and paid_to and paid_from > paid_to:
             raise BadRequestError("The start date must be on or before the end date.")
         statement = (
@@ -539,6 +542,22 @@ class PaymentService:
                         )
                     ),
                 )
+            )
+        if unplaced:
+            statement = statement.where(
+                Payment.contract_id.is_(None),
+                Payment.id.not_in(
+                    select(PaymentAllocation.payment_id)
+                    .join(Invoice, Invoice.id == PaymentAllocation.invoice_id)
+                    .outerjoin(TenantOccupancy, TenantOccupancy.id == Invoice.contract_id)
+                    .outerjoin(Booking, Booking.id == Invoice.booking_id)
+                    .where(
+                        PaymentAllocation.removed_at.is_(None),
+                        func.coalesce(TenantOccupancy.property_id, Booking.property_id).is_not(
+                            None
+                        ),
+                    )
+                ),
             )
         if company_profile_id is not None:
             # Received by the entity, or applied to one of its invoices: as the balance
