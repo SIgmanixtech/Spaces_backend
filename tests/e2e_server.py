@@ -101,6 +101,13 @@ class StandInAuth:
         self.code_users: dict[str, uuid.UUID] = {}
         self.code_users_pending: set[str] = set()
 
+    def create_user(self, email: str, password: str, full_name: str) -> str:
+        """An administrator adds a team member (22 Dec 2026): they sign in with this password.
+        Returns the user id, as Supabase does."""
+        user_id = uuid.uuid4()
+        self.accounts[email.lower()] = (user_id, password)
+        return str(user_id)
+
     def _issue(
         self, user_id: uuid.UUID = ADMIN_ID, email: str | None = E2E_EMAIL, phone: str | None = None
     ) -> SupabaseSession:

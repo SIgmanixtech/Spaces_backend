@@ -422,7 +422,10 @@ class InvoiceService:
         *,
         account_id: uuid.UUID | None = None,
         status: InvoiceStatus | None = None,
+        issuer_profile_id: uuid.UUID | None = None,
+        unpaid: bool = False,
     ) -> tuple[list[InvoiceRead], int]:
+        """`unpaid`: issued invoices with something left to pay (verified payments only)."""
         AccountService(self.session, self.actor).ensure()
         statement = (
             select(Invoice)
@@ -433,6 +436,8 @@ class InvoiceService:
             statement = statement.where(Invoice.account_id == account_id)
         if status is not None:
             statement = statement.where(Invoice.status == status)
+        if issuer_profile_id is not None:
+            statement = statement.where(Invoice.issuer_profile_id == issuer_profile_id)
         if query.search:
             statement = statement.where(
                 text_search(
@@ -446,6 +451,14 @@ class InvoiceService:
                 )
             )
         statement = statement.order_by(Invoice.invoice_date.desc(), Invoice.created_at.desc())
+        if unpaid:
+            issued = list(
+                self.session.scalars(statement.where(Invoice.status == InvoiceStatus.ISSUED))
+            )
+            totals, paid, _ = self._sums([i.id for i in issued])
+            owed = [i for i in issued if paid[i.id] < totals[i.id]]
+            start = (query.page - 1) * query.page_size
+            return self._reads(owed[start : start + query.page_size]), len(owed)
         rows, total = paginate_rows(self.session, statement, query)
         return self._reads([r[0] for r in rows]), total
 

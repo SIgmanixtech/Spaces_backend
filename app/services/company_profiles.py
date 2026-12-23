@@ -8,12 +8,13 @@ from __future__ import annotations
 import uuid
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.core.errors import BadRequestError, ConflictError, NotFoundError
-from app.models.company import CompanyProfile
+from app.models.company import CompanyProfile, PropertyIssuer
 from app.models.property import Property
+from app.models.space import Space
 from app.models.user import AppUser
 from app.schemas.company import CompanyProfileRead, InvoiceNumbers, ProfileProperty
 from app.services.base import commit, flush, log_activity
@@ -85,10 +86,33 @@ class CompanyProfileService:
                 owned[prop.company_profile_id].append(  # type: ignore[index]
                     ProfileProperty(id=prop.id, name=prop.name, city=prop.city)
                 )
+        # Where else it may invoice (property_issuers), and the spaces that name it as their
+        # default issuer (22 Dec 2026: shown on My Accounts).
+        issues_for: dict[uuid.UUID, list[ProfileProperty]] = {p.id: [] for p in profiles}
+        defaults: dict[uuid.UUID, int] = {}
+        if profiles:
+            for profile_id, prop in self.session.execute(
+                select(PropertyIssuer.company_profile_id, Property)
+                .join(Property, Property.id == PropertyIssuer.property_id)
+                .where(PropertyIssuer.company_profile_id.in_(owned))
+                .order_by(Property.name, Property.id)
+            ):
+                issues_for[profile_id].append(
+                    ProfileProperty(id=prop.id, name=prop.name, city=prop.city)
+                )
+            defaults = dict(
+                self.session.execute(
+                    select(Space.default_issuer_id, func.count())
+                    .where(Space.default_issuer_id.in_(owned), Space.archived_at.is_(None))
+                    .group_by(Space.default_issuer_id)
+                ).all()
+            )
         return [
             CompanyProfileRead(
                 **{k: getattr(p, k) for k in (*FIELD_NAMES, "id", "created_at", "updated_at")},
                 properties=owned[p.id],
+                issuer_properties=issues_for[p.id],
+                default_issuer_spaces=defaults.get(p.id, 0),
                 has_signature=p.signature_path is not None,
                 has_logo=p.logo_path is not None,
                 verification_status=p.verification_status,

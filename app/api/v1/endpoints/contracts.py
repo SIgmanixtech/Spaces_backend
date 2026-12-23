@@ -6,7 +6,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, Query
 
-from app.api.dependencies import CurrentAdmin, DbSession, ListParams
+from app.api.dependencies import CanViewAccounts, CurrentAdmin, DbSession, ListParams
 from app.api.responses import NOT_FOUND, PROTECTED, _error
 from app.models.enums import ContractCategory
 from app.schemas.common import Page
@@ -43,7 +43,7 @@ HELD = {
 
 @router.get("", response_model=Page[ContractRead], summary="List contracts")
 def list_contracts(
-    admin: CurrentAdmin,
+    admin: CanViewAccounts,
     session: DbSession,
     query: ListParams,
     property_id: uuid.UUID | None = None,
@@ -184,7 +184,9 @@ def create_contract(admin: CurrentAdmin, session: DbSession, body: ContractCreat
 @router.get(
     "/{contract_id}", response_model=ContractRead, responses=NOT_FOUND, summary="Get a contract"
 )
-def get_contract(admin: CurrentAdmin, session: DbSession, contract_id: uuid.UUID) -> ContractRead:
+def get_contract(
+    admin: CanViewAccounts, session: DbSession, contract_id: uuid.UUID
+) -> ContractRead:
     return ContractService(session, admin).get(contract_id)
 
 
@@ -360,7 +362,7 @@ def contract_scope(
     summary="A contract's history",
 )
 def contract_history(
-    admin: CurrentAdmin, session: DbSession, contract_id: uuid.UUID
+    admin: CanViewAccounts, session: DbSession, contract_id: uuid.UUID
 ) -> list[ActivityEntry]:
     """Every recorded change, oldest first. Not paginated."""
     return ContractService(session, admin).history(contract_id)

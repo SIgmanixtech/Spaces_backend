@@ -36,6 +36,7 @@ from app.models.crm import (
 )
 from app.models.file import StoredFile
 from app.models.invoice import (
+    DepositAdjustment,
     Invoice,
     InvoiceAllocation,
     InvoiceLine,
@@ -104,6 +105,7 @@ __all__ = [
     "MetaLeadForm",
     "Proposal",
     "ProposalSpace",
+    "DepositAdjustment",
     "Payment",
     "PaymentAllocation",
     "Property",

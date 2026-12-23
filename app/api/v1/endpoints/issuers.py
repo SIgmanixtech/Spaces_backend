@@ -4,7 +4,7 @@ import uuid
 
 from fastapi import APIRouter
 
-from app.api.dependencies import CurrentAdmin, DbSession
+from app.api.dependencies import CanEditCompany, CanViewAccounts, DbSession
 from app.api.responses import CONFLICT, NOT_FOUND, PROTECTED
 from app.models.property import Property
 from app.schemas.company import CompanyProfileRead, Verification
@@ -32,7 +32,7 @@ router = APIRouter(tags=["Issuers"], responses=PROTECTED)
     summary="Mark a profile verified (or not) to issue invoices",
 )
 def verify_profile(
-    admin: CurrentAdmin, session: DbSession, profile_id: uuid.UUID, body: Verification
+    admin: CanEditCompany, session: DbSession, profile_id: uuid.UUID, body: Verification
 ) -> CompanyProfileRead:
     """Verified needs its legal name, registered address and PAN. Unverifying needs a note."""
     IssuerService(session, admin).verify(profile_id, body.verified, body.note)
@@ -46,7 +46,7 @@ def verify_profile(
     summary="Who owns the property, and how much",
 )
 def property_owners(
-    admin: CurrentAdmin, session: DbSession, property_id: uuid.UUID
+    admin: CanViewAccounts, session: DbSession, property_id: uuid.UUID
 ) -> list[OwnerRead]:
     return [
         OwnerRead(
@@ -65,7 +65,7 @@ def property_owners(
     summary="Set the property's owners (not who invoices)",
 )
 def set_property_owners(
-    admin: CurrentAdmin, session: DbSession, property_id: uuid.UUID, body: OwnersBody
+    admin: CanEditCompany, session: DbSession, property_id: uuid.UUID, body: OwnersBody
 ) -> list[OwnerRead]:
     service = IssuerService(session, admin)
     service.set_owners(property_id, [o.model_dump() for o in body.owners])
@@ -94,7 +94,7 @@ def _issuers(session: DbSession, property_id: uuid.UUID, profiles: list) -> list
     summary="Companies allowed to invoice for the property",
 )
 def property_issuers(
-    admin: CurrentAdmin, session: DbSession, property_id: uuid.UUID
+    admin: CanViewAccounts, session: DbSession, property_id: uuid.UUID
 ) -> list[IssuerRead]:
     return _issuers(session, property_id, IssuerService(session, admin).issuers(property_id))
 
@@ -106,7 +106,7 @@ def property_issuers(
     summary="Set the companies allowed to invoice for the property",
 )
 def set_property_issuers(
-    admin: CurrentAdmin, session: DbSession, property_id: uuid.UUID, body: IssuersBody
+    admin: CanEditCompany, session: DbSession, property_id: uuid.UUID, body: IssuersBody
 ) -> list[IssuerRead]:
     """The property's own company is always kept. A company still a space's default issuer
     cannot be removed."""
@@ -121,7 +121,7 @@ def set_property_issuers(
     summary="Set the company that invoices a space by default",
 )
 def set_space_issuer(
-    admin: CurrentAdmin, session: DbSession, space_id: uuid.UUID, body: SpaceIssuerBody
+    admin: CanEditCompany, session: DbSession, space_id: uuid.UUID, body: SpaceIssuerBody
 ) -> SpaceIssuerBody:
     space = IssuerService(session, admin).set_space_issuer(space_id, body.company_profile_id)
     return SpaceIssuerBody(company_profile_id=space.default_issuer_id)
@@ -134,7 +134,7 @@ def set_space_issuer(
     summary="Internal shares of a space's amount, newest first",
 )
 def space_allocations(
-    admin: CurrentAdmin, session: DbSession, space_id: uuid.UUID
+    admin: CanViewAccounts, session: DbSession, space_id: uuid.UUID
 ) -> list[AllocationRead]:
     return [
         AllocationRead(
@@ -155,7 +155,7 @@ def space_allocations(
     summary="Share a space's amount among participants from a date",
 )
 def set_space_allocations(
-    admin: CurrentAdmin, session: DbSession, space_id: uuid.UUID, body: AllocationBody
+    admin: CanEditCompany, session: DbSession, space_id: uuid.UUID, body: AllocationBody
 ) -> list[AllocationRead]:
     """Internal only: the customer is invoiced once for the full amount; the shares add up
     to 100% and are never invoiced. Earlier shares end the day before."""
@@ -172,7 +172,7 @@ def set_space_allocations(
     summary="What the property still needs before its invoices can be issued",
 )
 def billing_readiness(
-    admin: CurrentAdmin, session: DbSession, property_id: uuid.UUID
+    admin: CanViewAccounts, session: DbSession, property_id: uuid.UUID
 ) -> BillingReadiness:
     """Read only: nothing is verified, numbered or filled in."""
     return BillingReadiness.model_validate(readiness(session, property_id))

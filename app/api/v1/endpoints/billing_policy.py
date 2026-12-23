@@ -5,7 +5,13 @@ import uuid
 
 from fastapi import APIRouter
 
-from app.api.dependencies import CurrentAdmin, DbSession
+from app.api.dependencies import (
+    CanManageInvoices,
+    CanRecordPayments,
+    CanViewAccounts,
+    CanViewPayments,
+    DbSession,
+)
 from app.api.responses import CONFLICT, NOT_FOUND, PROTECTED
 from app.models.billing_policy import BillingPolicy
 from app.models.enums import ExceptionStatus
@@ -31,7 +37,7 @@ def _read(policy: BillingPolicy) -> BillingPolicyRead:
 
 
 @router.get("/billing-policies", response_model=list[BillingPolicyRead], summary="Billing policies")
-def list_policies(admin: CurrentAdmin, session: DbSession) -> list[BillingPolicyRead]:
+def list_policies(admin: CanViewAccounts, session: DbSession) -> list[BillingPolicyRead]:
     return [_read(p) for p in BillingPolicyService(session, admin).list()]
 
 
@@ -43,7 +49,7 @@ def list_policies(admin: CurrentAdmin, session: DbSession) -> list[BillingPolicy
     summary="Add a billing policy (a draft until approved)",
 )
 def create_policy(
-    admin: CurrentAdmin, session: DbSession, body: BillingPolicyIn
+    admin: CanManageInvoices, session: DbSession, body: BillingPolicyIn
 ) -> BillingPolicyRead:
     return _read(BillingPolicyService(session, admin).create(body))
 
@@ -55,7 +61,7 @@ def create_policy(
     summary="Change a draft billing policy",
 )
 def update_policy(
-    admin: CurrentAdmin, session: DbSession, policy_id: uuid.UUID, body: BillingPolicyIn
+    admin: CanManageInvoices, session: DbSession, policy_id: uuid.UUID, body: BillingPolicyIn
 ) -> BillingPolicyRead:
     return _read(BillingPolicyService(session, admin).update(policy_id, body))
 
@@ -67,7 +73,7 @@ def update_policy(
     summary="Approve a policy as the agreed rule (recalculates nothing)",
 )
 def approve_policy(
-    admin: CurrentAdmin, session: DbSession, policy_id: uuid.UUID
+    admin: CanManageInvoices, session: DbSession, policy_id: uuid.UUID
 ) -> BillingPolicyRead:
     return _read(BillingPolicyService(session, admin).approve(policy_id))
 
@@ -79,7 +85,7 @@ def approve_policy(
     summary="Retire a billing policy",
 )
 def retire_policy(
-    admin: CurrentAdmin, session: DbSession, policy_id: uuid.UUID
+    admin: CanManageInvoices, session: DbSession, policy_id: uuid.UUID
 ) -> BillingPolicyRead:
     return _read(BillingPolicyService(session, admin).retire(policy_id))
 
@@ -91,7 +97,7 @@ def retire_policy(
     summary="Work out a billing period with its formula (stores nothing)",
 )
 def preview_calculation(
-    admin: CurrentAdmin, session: DbSession, body: CalculationIn
+    admin: CanViewAccounts, session: DbSession, body: CalculationIn
 ) -> CalculationRead:
     result, due = BillingPolicyService(session, admin).preview(body)
     return CalculationRead(
@@ -122,7 +128,7 @@ def preview_calculation(
     summary="Differences found between records and their sources",
 )
 def list_exceptions(
-    admin: CurrentAdmin, session: DbSession, status: ExceptionStatus | None = None
+    admin: CanViewPayments, session: DbSession, status: ExceptionStatus | None = None
 ) -> list[ExceptionRead]:
     return BillingPolicyService(session, admin).exceptions(status)
 
@@ -134,7 +140,7 @@ def list_exceptions(
     responses=NOT_FOUND,
     summary="Record an exception (changes no amount)",
 )
-def add_exception(admin: CurrentAdmin, session: DbSession, body: ExceptionIn) -> ExceptionRead:
+def add_exception(admin: CanRecordPayments, session: DbSession, body: ExceptionIn) -> ExceptionRead:
     return BillingPolicyService(session, admin).add_exception(body)
 
 
@@ -145,6 +151,6 @@ def add_exception(admin: CurrentAdmin, session: DbSession, body: ExceptionIn) ->
     summary="Record the authorised decision on an exception",
 )
 def decide_exception(
-    admin: CurrentAdmin, session: DbSession, exception_id: uuid.UUID, body: ExceptionDecision
+    admin: CanRecordPayments, session: DbSession, exception_id: uuid.UUID, body: ExceptionDecision
 ) -> ExceptionRead:
     return BillingPolicyService(session, admin).decide(exception_id, body)

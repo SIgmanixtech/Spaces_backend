@@ -77,6 +77,14 @@ class PublicPropertyCard(ReadSchema):
         "booking period. ENQUIRY: listed for enquiries only."
     )
     bookable_spaces: int
+    rentable_spaces: int = Field(0, description="Listed rentable spaces, bookable online or not.")
+    area_sqft: float | None = Field(None, description="The property's built-up area.")
+    space_area_min_sqft: float | None = Field(
+        None, description="The smallest rentable space with an area recorded."
+    )
+    space_area_max_sqft: float | None = Field(
+        None, description="The largest rentable space with an area recorded."
+    )
 
 
 class PublicSpace(ReadSchema):
@@ -133,7 +141,6 @@ class PublicPropertyDetail(PublicPropertyCard):
     postal_code: str
     latitude: float | None
     longitude: float | None
-    area_sqft: float | None
     bookable: bool = Field(description="Whether the property is open for bookings now.")
     buildings: list[PublicBuilding]
     images: list[PublicImage] = Field(

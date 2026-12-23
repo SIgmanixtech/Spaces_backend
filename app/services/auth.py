@@ -17,6 +17,7 @@ from sqlalchemy.orm import Session
 from app.core.config import get_settings
 from app.core.errors import (
     BadRequestError,
+    ConflictError,
     EmailNotConfirmedError,
     ForbiddenError,
     ServiceUnavailableError,
@@ -201,6 +202,38 @@ class SupabaseAuthGateway:
             )
         except httpx.HTTPError:
             raise ServiceUnavailableError("The authentication service is unavailable.") from None
+
+    def create_user(self, email: str, password: str, full_name: str) -> str:
+        """Create a confirmed sign-in with this password (a team member of the admin app,
+        22 Dec 2026). Returns its user id. Nothing is emailed: the administrator gives the
+        person their temporary password, and they change it from the sign-in page."""
+        response = self._admin(
+            "POST",
+            "/admin/users",
+            json={
+                "email": email,
+                "password": password,
+                "email_confirm": True,
+                "user_metadata": {"full_name": full_name},
+            },
+        )
+        if response.status_code in (200, 201):
+            body = response.json()
+            return str((body.get("user") or body)["id"])
+        if response.status_code in (409, 422):
+            body = response.json() if response.content else {}
+            message = str(body.get("msg") or body.get("message") or "").lower()
+            if "password" in message:
+                raise BadRequestError(
+                    "Choose a stronger temporary password (at least 8 characters)."
+                )
+            raise ConflictError(
+                "This email already has a sign-in. Use another email, or ask support to "
+                "link the existing sign-in."
+            )
+        if response.status_code == 429:
+            raise ServiceUnavailableError("Too many requests just now. Try again shortly.")
+        raise ServiceUnavailableError("The sign-in could not be created. Try again later.")
 
     def invite(self, email: str, full_name: str) -> Invitation:
         """Ask Supabase to email an invitation (a link to choose a password). Supabase

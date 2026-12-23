@@ -1,13 +1,23 @@
 """Company profiles (Phase 4B): the legal entity that owns properties and signs their
-agreements. Administrators only; never exposed to the client app."""
+agreements; "My Accounts" in the admin app (22 Dec 2026). Administrators, and team members
+with the matching permission. Bank details are masked for anyone without VIEW_BANK_DETAILS,
+and changed only with EDIT_BANK_DETAILS. Never exposed to the client app."""
 
 import uuid
 
 from fastapi import APIRouter, UploadFile
 
-from app.api.dependencies import CurrentAdmin, DbSession
+from app.api.dependencies import (
+    CanEditCompany,
+    CanManageInvoices,
+    CanViewAccounts,
+    DbSession,
+)
 from app.api.responses import NOT_FOUND, PROTECTED, _error
 from app.api.v1.endpoints.files import Storage
+from app.core.errors import BadRequestError, ForbiddenError
+from app.models.enums import Permission
+from app.models.user import AppUser
 from app.schemas.agreement import LinkRead
 from app.schemas.company import (
     CompanyProfileCreate,
@@ -21,20 +31,62 @@ from app.services.tenant_signature import LINK_SECONDS, SIGNATURE_MAX_BYTES
 
 router = APIRouter(prefix="/company-profiles", tags=["Company profiles"], responses=PROTECTED)
 BAD = {400: _error("A property id does not exist.")}
+BANK_FIELDS = (
+    "bank_name",
+    "bank_account_name",
+    "bank_account_number",
+    "bank_ifsc",
+    "bank_branch",
+    "upi_id",
+)
+
+
+def _mask(value: str | None, keep: int) -> str | None:
+    if not value:
+        return value
+    return "•" * max(len(value) - keep, 2) + value[-keep:]
+
+
+def _refuse_masked(values: dict) -> None:
+    """A masked number sent back (from a page that showed only its end) would replace the
+    real one with dots: refused, so the full details must be typed."""
+    for field in BANK_FIELDS:
+        value = values.get(field)
+        if isinstance(value, str) and "•" in value:
+            raise BadRequestError("Enter the full bank details; a masked value cannot be saved.")
+
+
+def shown(profile: CompanyProfileRead, user: AppUser) -> CompanyProfileRead:
+    """The profile as `user` may see it: without VIEW_BANK_DETAILS the account number, IFSC
+    and UPI id show only their last characters (enough to recognise, not to use)."""
+    if user.can(Permission.VIEW_BANK_DETAILS):
+        return profile
+    return profile.model_copy(
+        update={
+            "bank_account_number": _mask(profile.bank_account_number, 4),
+            "bank_ifsc": _mask(profile.bank_ifsc, 4),
+            "upi_id": _mask(profile.upi_id, 3),
+            "bank_details_hidden": True,
+        }
+    )
 
 
 @router.get("", response_model=list[CompanyProfileRead], summary="List company profiles")
-def list_profiles(admin: CurrentAdmin, session: DbSession) -> list[CompanyProfileRead]:
-    return CompanyProfileService(session, admin).list()
+def list_profiles(user: CanViewAccounts, session: DbSession) -> list[CompanyProfileRead]:
+    return [shown(p, user) for p in CompanyProfileService(session, user).list()]
 
 
 @router.post(
     "", response_model=CompanyProfileRead, status_code=201, summary="Create a company profile"
 )
 def create_profile(
-    admin: CurrentAdmin, session: DbSession, body: CompanyProfileCreate
+    user: CanEditCompany, session: DbSession, body: CompanyProfileCreate
 ) -> CompanyProfileRead:
-    return CompanyProfileService(session, admin).create(body.model_dump())
+    values = body.model_dump()
+    if any(values.get(f) for f in BANK_FIELDS) and not user.can(Permission.EDIT_BANK_DETAILS):
+        raise ForbiddenError("Entering bank details needs the Edit bank details permission.")
+    _refuse_masked(values)
+    return shown(CompanyProfileService(session, user).create(values), user)
 
 
 @router.get(
@@ -44,9 +96,9 @@ def create_profile(
     summary="A company profile",
 )
 def get_profile(
-    admin: CurrentAdmin, session: DbSession, profile_id: uuid.UUID
+    user: CanViewAccounts, session: DbSession, profile_id: uuid.UUID
 ) -> CompanyProfileRead:
-    return CompanyProfileService(session, admin).get(profile_id)
+    return shown(CompanyProfileService(session, user).get(profile_id), user)
 
 
 @router.patch(
@@ -56,12 +108,15 @@ def get_profile(
     summary="Update a company profile",
 )
 def update_profile(
-    admin: CurrentAdmin, session: DbSession, profile_id: uuid.UUID, body: CompanyProfileUpdate
+    user: CanEditCompany, session: DbSession, profile_id: uuid.UUID, body: CompanyProfileUpdate
 ) -> CompanyProfileRead:
-    """Agreements already generated keep the values they were made with."""
-    return CompanyProfileService(session, admin).update(
-        profile_id, body.model_dump(exclude_unset=True)
-    )
+    """Agreements already generated keep the values they were made with. Bank fields need
+    EDIT_BANK_DETAILS too."""
+    values = body.model_dump(exclude_unset=True)
+    if any(f in values for f in BANK_FIELDS) and not user.can(Permission.EDIT_BANK_DETAILS):
+        raise ForbiddenError("Changing bank details needs the Edit bank details permission.")
+    _refuse_masked(values)
+    return shown(CompanyProfileService(session, user).update(profile_id, values), user)
 
 
 @router.put(
@@ -75,10 +130,12 @@ def update_profile(
     summary="Set the next tax invoice number of this financial year",
 )
 def set_next_invoice_number(
-    admin: CurrentAdmin, session: DbSession, profile_id: uuid.UUID, body: NextInvoiceNumber
+    user: CanManageInvoices, session: DbSession, profile_id: uuid.UUID, body: NextInvoiceNumber
 ) -> CompanyProfileRead:
     """Continues the numbers already used outside the app. It only goes up."""
-    return CompanyProfileService(session, admin).set_next_number(profile_id, body.next_number)
+    return shown(
+        CompanyProfileService(session, user).set_next_number(profile_id, body.next_number), user
+    )
 
 
 @router.get(
@@ -88,9 +145,9 @@ def set_next_invoice_number(
     summary="A short-lived link to the signature printed on invoices",
 )
 def get_profile_signature(
-    admin: CurrentAdmin, session: DbSession, storage: Storage, profile_id: uuid.UUID
+    user: CanViewAccounts, session: DbSession, storage: Storage, profile_id: uuid.UUID
 ) -> LinkRead:
-    url = CompanyProfileService(session, admin).signature_link(profile_id, storage)
+    url = CompanyProfileService(session, user).signature_link(profile_id, storage)
     return LinkRead(url=url, expires_in=LINK_SECONDS)
 
 
@@ -101,7 +158,7 @@ def get_profile_signature(
     summary="Add or replace the signature printed on invoices",
 )
 def put_profile_signature(
-    admin: CurrentAdmin,
+    user: CanEditCompany,
     session: DbSession,
     storage: Storage,
     profile_id: uuid.UUID,
@@ -109,9 +166,10 @@ def put_profile_signature(
 ) -> CompanyProfileRead:
     """PNG or JPG, at most 2 MB. Printed on invoices issued from now on; invoices already
     issued keep theirs."""
-    return CompanyProfileService(session, admin).set_signature(
+    profile = CompanyProfileService(session, user).set_signature(
         profile_id, signature.file.read(SIGNATURE_MAX_BYTES + 1), storage
     )
+    return shown(profile, user)
 
 
 @router.delete(
@@ -121,9 +179,9 @@ def put_profile_signature(
     summary="Stop printing the signature on new invoices",
 )
 def delete_profile_signature(
-    admin: CurrentAdmin, session: DbSession, profile_id: uuid.UUID
+    user: CanEditCompany, session: DbSession, profile_id: uuid.UUID
 ) -> CompanyProfileRead:
-    return CompanyProfileService(session, admin).remove_signature(profile_id)
+    return shown(CompanyProfileService(session, user).remove_signature(profile_id), user)
 
 
 @router.get(
@@ -133,9 +191,9 @@ def delete_profile_signature(
     summary="A short-lived link to the logo printed on invoices",
 )
 def get_profile_logo(
-    admin: CurrentAdmin, session: DbSession, storage: Storage, profile_id: uuid.UUID
+    user: CanViewAccounts, session: DbSession, storage: Storage, profile_id: uuid.UUID
 ) -> LinkRead:
-    url = CompanyProfileService(session, admin).logo_link(profile_id, storage)
+    url = CompanyProfileService(session, user).logo_link(profile_id, storage)
     return LinkRead(url=url, expires_in=LINK_SECONDS)
 
 
@@ -146,7 +204,7 @@ def get_profile_logo(
     summary="Add or replace the logo printed on invoices",
 )
 def put_profile_logo(
-    admin: CurrentAdmin,
+    user: CanEditCompany,
     session: DbSession,
     storage: Storage,
     profile_id: uuid.UUID,
@@ -154,9 +212,10 @@ def put_profile_logo(
 ) -> CompanyProfileRead:
     """PNG or JPG, at most 2 MB. Printed on invoices issued from now on; invoices already
     issued keep theirs."""
-    return CompanyProfileService(session, admin).set_logo(
+    profile = CompanyProfileService(session, user).set_logo(
         profile_id, logo.file.read(SIGNATURE_MAX_BYTES + 1), storage
     )
+    return shown(profile, user)
 
 
 @router.delete(
@@ -166,9 +225,9 @@ def put_profile_logo(
     summary="Stop printing the logo on new invoices",
 )
 def delete_profile_logo(
-    admin: CurrentAdmin, session: DbSession, profile_id: uuid.UUID
+    user: CanEditCompany, session: DbSession, profile_id: uuid.UUID
 ) -> CompanyProfileRead:
-    return CompanyProfileService(session, admin).remove_logo(profile_id)
+    return shown(CompanyProfileService(session, user).remove_logo(profile_id), user)
 
 
 @router.put(
@@ -178,6 +237,7 @@ def delete_profile_logo(
     summary="Set the properties this profile owns",
 )
 def set_properties(
-    admin: CurrentAdmin, session: DbSession, profile_id: uuid.UUID, body: ProfileProperties
+    user: CanEditCompany, session: DbSession, profile_id: uuid.UUID, body: ProfileProperties
 ) -> CompanyProfileRead:
-    return CompanyProfileService(session, admin).set_properties(profile_id, body.property_ids)
+    profile = CompanyProfileService(session, user).set_properties(profile_id, body.property_ids)
+    return shown(profile, user)

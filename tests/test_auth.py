@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 
 from app.api.dependencies import require_roles
 from app.core.errors import ForbiddenError
-from app.models.enums import UserRole
+from app.models.enums import Permission, UserRole
 from app.models.user import AppUser
 from tests.conftest import make_token
 
@@ -86,6 +86,8 @@ def test_me_returns_the_admin(api: TestClient, admin_user: AppUser) -> None:
         "phone": None,
         "full_name": None,
         "role": "ADMIN",
+        # An administrator has every permission (22 Dec 2026).
+        "permissions": [p.value for p in Permission],
     }
 
 

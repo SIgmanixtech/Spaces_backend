@@ -18,6 +18,10 @@ Rules this module keeps:
   reference is refused twice for one tenant account.
 * Proof of payment (PDF or image) is kept privately and shown only to administrators. It can
   be replaced only until the payment is verified.
+* A payment has a purpose (migration 0043): INVOICE, ADVANCE (applied to invoices later by
+  allocation) or SECURITY_DEPOSIT. A security deposit is held for its contract and is never
+  allocated to an invoice; what happens to it later is a deposit adjustment (refunded or
+  retained, see deposits.py). It is never counted as money received for invoices.
 
 Steps that change what an invoice has left lock the payment, then its invoices in id order,
 so two administrators can never allocate the same money twice.
@@ -32,14 +36,15 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from app.core.errors import BadRequestError, ConflictError, NotFoundError
 from app.models.account import Account
-from app.models.enums import InvoiceStatus, PaymentStatus
-from app.models.invoice import Invoice, Payment, PaymentAllocation
-from app.models.tenant import Tenant
+from app.models.company import CompanyProfile
+from app.models.enums import InvoiceStatus, PaymentPurpose, PaymentStatus
+from app.models.invoice import DepositAdjustment, Invoice, Payment, PaymentAllocation
+from app.models.tenant import Tenant, TenantOccupancy
 from app.models.user import AppUser
 from app.repositories.base import paginate_rows, text_search
 from app.schemas.common import ListQuery
@@ -160,6 +165,11 @@ class PaymentService:
         self, payment: Payment, wanted: list[dict[str, Any]], invoices: dict[uuid.UUID, Invoice]
     ) -> list[str]:
         """Add allocations; the caller has locked the payment and the invoices."""
+        if wanted and payment.purpose == PaymentPurpose.SECURITY_DEPOSIT:
+            raise ConflictError(
+                f"Payment {payment.reference} is a security deposit: it is held for the "
+                "contract and never pays an invoice. Record a refund or retention instead."
+            )
         if payment.status not in HOLDING:
             raise ConflictError(
                 f"Payment {payment.reference} is {payment.status.lower()}; it pays no invoice."
@@ -240,9 +250,27 @@ class PaymentService:
                 raise ConflictError(
                     f"Payment {duplicate} already has this {values['method'].lower()} reference."
                 )
+        purpose = PaymentPurpose(values.get("purpose") or PaymentPurpose.INVOICE)
+        contract_id, profile_id = values.get("contract_id"), values.get("company_profile_id")
+        if purpose == PaymentPurpose.SECURITY_DEPOSIT:
+            if allocations:
+                raise BadRequestError("A security deposit is held, never allocated to an invoice.")
+            if contract_id is None:
+                raise BadRequestError("Choose the contract this security deposit is for.")
+        if contract_id is not None:
+            tenant_of = self.session.scalar(
+                select(TenantOccupancy.tenant_id).where(TenantOccupancy.id == contract_id)
+            )
+            if tenant_of is None or tenant_of != account.tenant_id:
+                raise BadRequestError("Choose one of this tenant's contracts.")
+        if profile_id is not None and self.session.get(CompanyProfile, profile_id) is None:
+            raise BadRequestError("That billing entity does not exist.")
         invoices = self._invoices(set(ids))
         payment = Payment(
             account_id=account_id,
+            purpose=purpose,
+            contract_id=contract_id,
+            company_profile_id=profile_id,
             amount=values["amount"],
             currency=values.get("currency") or "INR",
             paid_on=values["paid_on"],
@@ -258,11 +286,24 @@ class PaymentService:
             raise ConflictError("A payment with this reference was just recorded.") from exc
         self.session.refresh(payment, ["reference"])
         made = self._allocate(payment, allocations, invoices)
+        kind = {
+            PaymentPurpose.INVOICE: "Payment",
+            PaymentPurpose.ADVANCE: "Advance",
+            PaymentPurpose.SECURITY_DEPOSIT: "Security deposit",
+        }[purpose]
         self._log(
             "recorded",
             payment,
-            f"Payment {payment.reference} of {payment.currency} {payment.amount} recorded"
-            + (f" for {', '.join(made)}" if made else ", not allocated to an invoice yet")
+            f"{kind} {payment.reference} of {payment.currency} {payment.amount} recorded"
+            + (
+                f" for {', '.join(made)}"
+                if made
+                else (
+                    ", held for the contract"
+                    if purpose == PaymentPurpose.SECURITY_DEPOSIT
+                    else ", not allocated to an invoice yet"
+                )
+            )
             + "; it counts once verified.",
         )
         commit(self.session)
@@ -275,6 +316,8 @@ class PaymentService:
             raise NotFoundError("Invoice not found.")
         if invoice.status != InvoiceStatus.ISSUED:
             raise ConflictError("Payments are recorded only against an issued invoice.")
+        if values.get("purpose") == PaymentPurpose.SECURITY_DEPOSIT:
+            raise BadRequestError("A security deposit never pays an invoice.")
         return self.record(
             invoice.account_id,
             {**values, "currency": invoice.currency},
@@ -366,6 +409,15 @@ class PaymentService:
         if not reason:
             raise BadRequestError("Give a reason.")
         payment = self._step(payment_id, PaymentStatus.VERIFIED)
+        if self.session.scalar(
+            select(func.count())
+            .select_from(DepositAdjustment)
+            .where(DepositAdjustment.payment_id == payment.id)
+        ):
+            raise ConflictError(
+                f"Part of deposit {payment.reference} was already refunded or retained; "
+                "it cannot be reversed."
+            )
         payment.status = PaymentStatus.REVERSED.value
         payment.reversed_at = datetime.now(UTC)
         payment.reversed_by = self.actor.id
@@ -438,15 +490,37 @@ class PaymentService:
         invoice_id: uuid.UUID | None = None,
         status: PaymentStatus | None = None,
         unallocated: bool = False,
+        purpose: PaymentPurpose | None = None,
+        company_profile_id: uuid.UUID | None = None,
     ) -> tuple[list[PaymentRead], int]:
         statement = (
             select(Payment)
             .join(Account, Account.id == Payment.account_id)
             .join(Tenant, Tenant.id == Account.tenant_id)
         )
-        for column, value in ((Payment.account_id, account_id), (Payment.status, status)):
+        for column, value in (
+            (Payment.account_id, account_id),
+            (Payment.status, status),
+            (Payment.purpose, purpose),
+        ):
             if value is not None:
                 statement = statement.where(column == value)
+        if company_profile_id is not None:
+            # Received by the entity, or applied to one of its invoices: as the balance
+            # summary counts them.
+            statement = statement.where(
+                or_(
+                    Payment.company_profile_id == company_profile_id,
+                    Payment.id.in_(
+                        select(PaymentAllocation.payment_id)
+                        .join(Invoice, Invoice.id == PaymentAllocation.invoice_id)
+                        .where(
+                            Invoice.issuer_profile_id == company_profile_id,
+                            PaymentAllocation.removed_at.is_(None),
+                        )
+                    ),
+                )
+            )
         if invoice_id is not None:
             statement = statement.where(
                 Payment.id.in_(
@@ -464,7 +538,11 @@ class PaymentService:
                 )
                 .scalar_subquery()
             )
-            statement = statement.where(Payment.status.in_(HOLDING), used < Payment.amount)
+            statement = statement.where(
+                Payment.status.in_(HOLDING),
+                used < Payment.amount,
+                Payment.purpose != PaymentPurpose.SECURITY_DEPOSIT,
+            )
         if query.search:
             numbers = (
                 select(PaymentAllocation.payment_id)
@@ -515,6 +593,20 @@ class PaymentService:
                 )
             )
         }
+        companies = dict(
+            self.session.execute(
+                select(CompanyProfile.id, CompanyProfile.legal_name).where(
+                    CompanyProfile.id.in_({p.company_profile_id for p in payments} - {None})
+                )
+            ).all()
+        )
+        contracts = dict(
+            self.session.execute(
+                select(TenantOccupancy.id, TenantOccupancy.reference).where(
+                    TenantOccupancy.id.in_({p.contract_id for p in payments} - {None})
+                )
+            ).all()
+        )
         out = []
         for p in payments:
             rows = [
@@ -542,11 +634,18 @@ class PaymentService:
                     invoice_reference=live[0].invoice_reference if len(live) == 1 else "",
                     allocations=rows,
                     allocated=allocated,
-                    unallocated=p.amount - allocated if p.status in HOLDING else ZERO,
+                    unallocated=p.amount - allocated
+                    if p.status in HOLDING and p.purpose != PaymentPurpose.SECURITY_DEPOSIT
+                    else ZERO,
                     amount=p.amount,
                     currency=p.currency,
                     paid_on=p.paid_on,
                     method=p.method,
+                    purpose=p.purpose,
+                    company_profile_id=p.company_profile_id,
+                    company_name=companies.get(p.company_profile_id),
+                    contract_id=p.contract_id,
+                    contract_reference=contracts.get(p.contract_id),
                     external_reference=p.external_reference,
                     status=p.status,
                     notes=p.notes,
@@ -589,7 +688,12 @@ def account_unallocated(
             func.sum(Payment.amount - func.coalesce(used.c.amount, ZERO)),
         )
         .outerjoin(used, used.c.payment_id == Payment.id)
-        .where(Payment.account_id.in_(account_ids), Payment.status.in_(HOLDING))
+        .where(
+            Payment.account_id.in_(account_ids),
+            Payment.status.in_(HOLDING),
+            # A security deposit is held, not money received for invoices.
+            Payment.purpose != PaymentPurpose.SECURITY_DEPOSIT,
+        )
         .group_by(Payment.account_id, Payment.currency, Payment.status)
     ):
         out[(account_id, currency)][0 if status == PaymentStatus.VERIFIED else 1] += left

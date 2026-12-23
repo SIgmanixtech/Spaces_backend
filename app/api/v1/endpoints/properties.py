@@ -5,7 +5,13 @@ from fastapi import APIRouter, File, Form, Query, UploadFile
 from fastapi.exceptions import RequestValidationError
 from pydantic import ValidationError
 
-from app.api.dependencies import AppSettings, CurrentAdmin, DbSession, ListParams
+from app.api.dependencies import (
+    AppSettings,
+    CanViewAccounts,
+    CurrentAdmin,
+    DbSession,
+    ListParams,
+)
 from app.api.responses import CONFLICT, NOT_FOUND, PROTECTED, _error
 from app.api.v1.endpoints.files import StorageFactory
 from app.models.enums import OccupancyStatus, PropertyStatus
@@ -20,7 +26,7 @@ router = APIRouter(prefix="/properties", tags=["Properties"], responses=PROTECTE
 
 @router.get("", response_model=Page[PropertyRead], summary="List properties")
 def list_properties(
-    admin: CurrentAdmin,
+    admin: CanViewAccounts,
     session: DbSession,
     query: ListParams,
     status: Annotated[PropertyStatus | None, Query(description="Operational status.")] = None,
@@ -119,7 +125,9 @@ def setup_property(
 @router.get(
     "/{property_id}", response_model=PropertyRead, responses=NOT_FOUND, summary="Get a property"
 )
-def get_property(admin: CurrentAdmin, session: DbSession, property_id: uuid.UUID) -> PropertyRead:
+def get_property(
+    admin: CanViewAccounts, session: DbSession, property_id: uuid.UUID
+) -> PropertyRead:
     service = PropertyService(session, admin)
     return service.to_read([service.get(property_id)])[0]
 

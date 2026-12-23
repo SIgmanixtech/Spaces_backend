@@ -44,8 +44,10 @@ from sqlalchemy.orm import Mapped, mapped_column
 from app.db.base import Base
 from app.models.enums import (
     ChargeCategory,
+    DepositAdjustmentKind,
     InvoiceStatus,
     PaymentMethod,
+    PaymentPurpose,
     PaymentStatus,
     TaxTreatment,
 )
@@ -238,6 +240,7 @@ class Payment(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     __table_args__ = (
         enum_check("status", PaymentStatus),
         enum_check("method", PaymentMethod),
+        enum_check("purpose", PaymentPurpose),
         CheckConstraint("amount > 0", name="amount_positive"),
         # A reversed payment was verified first, and keeps when (migration 0034).
         CheckConstraint(
@@ -288,6 +291,18 @@ class Payment(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     currency: Mapped[str] = mapped_column(String(3), nullable=False, server_default="INR")
     paid_on: Mapped[date] = mapped_column(Date, nullable=False)
     method: Mapped[str] = mapped_column(String(16), nullable=False)
+    # INVOICE, ADVANCE or SECURITY_DEPOSIT (migration 0043); see PaymentPurpose.
+    purpose: Mapped[str] = mapped_column(
+        String(20), nullable=False, server_default=PaymentPurpose.INVOICE.value
+    )
+    # The billing entity whose account received it, and the contract an advance or deposit
+    # is for (migration 0043). Optional: an invoice payment's entity is its invoices' issuer.
+    company_profile_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("company_profiles.id", ondelete="RESTRICT"), index=True
+    )
+    contract_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("tenant_occupancies.id", ondelete="RESTRICT"), index=True
+    )
     external_reference: Mapped[str | None] = mapped_column(String(100))
     status: Mapped[str] = mapped_column(
         String(16), nullable=False, server_default=PaymentStatus.RECORDED.value, index=True
@@ -355,6 +370,31 @@ class PaymentAllocation(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         ForeignKey("app_users.id", ondelete="SET NULL")
     )
     remove_reason: Mapped[str | None] = mapped_column(Text)
+
+
+class DepositAdjustment(UUIDPrimaryKeyMixin, TimestampMixin, Base):
+    """Part of a security deposit refunded to the tenant or retained (migration 0043), with
+    the date and the reason. Never deleted. A deposit never pays an invoice."""
+
+    __tablename__ = "deposit_adjustments"
+    __table_args__ = (
+        enum_check("kind", DepositAdjustmentKind),
+        CheckConstraint("amount > 0", name="amount_positive"),
+        CheckConstraint("length(trim(reason)) > 0", name="reason_given"),
+        Index("ix_deposit_adjustments_payment", "payment_id"),
+    )
+
+    payment_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("payments.id", ondelete="RESTRICT"), nullable=False
+    )
+    kind: Mapped[str] = mapped_column(String(16), nullable=False)
+    amount: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False)
+    happened_on: Mapped[date] = mapped_column(Date, nullable=False)
+    reason: Mapped[str] = mapped_column(Text, nullable=False)
+    external_reference: Mapped[str | None] = mapped_column(String(100))
+    created_by: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("app_users.id", ondelete="SET NULL")
+    )
 
 
 class InvoiceAllocation(UUIDPrimaryKeyMixin, TimestampMixin, Base):

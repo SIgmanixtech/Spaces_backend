@@ -155,6 +155,11 @@ class CompanyProfileRead(ReadSchema):
     bank_ifsc: str | None = None
     bank_branch: str | None = None
     upi_id: str | None = None
+    bank_details_hidden: bool = Field(
+        default=False,
+        description="True when the reader may not see bank details: the account number, "
+        "IFSC and UPI id show only their last characters.",
+    )
     lease_sac_code: str | None = None
     maintenance_sac_code: str | None = None
     has_signature: bool = False
@@ -166,6 +171,12 @@ class CompanyProfileRead(ReadSchema):
     verification_note: str | None = None
     invoice_numbers: InvoiceNumbers | None = Field(default=None, description="Null: no GSTIN.")
     properties: list[ProfileProperty]
+    issuer_properties: list[ProfileProperty] = Field(
+        default_factory=list, description="Properties it may issue invoices for."
+    )
+    default_issuer_spaces: int = Field(
+        default=0, description="Spaces whose invoices it issues by default."
+    )
     created_at: datetime
     updated_at: datetime
 

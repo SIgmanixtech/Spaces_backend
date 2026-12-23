@@ -11,6 +11,25 @@ class UserRole(StrEnum):
     ADMIN = "ADMIN"
     # A customer of the client app: sees published properties and only their own records.
     CUSTOMER = "CUSTOMER"
+    # A team member of the admin app (22 Dec 2026), e.g. the Accounts team: only what an
+    # administrator granted (see Permission). Never a customer.
+    STAFF = "STAFF"
+
+
+class Permission(StrEnum):
+    """What a team member may do in My Accounts (22 Dec 2026). Administrators have every
+    permission; a team member only those granted. Checked by the API on every request."""
+
+    VIEW_ACCOUNTS = "VIEW_ACCOUNTS"
+    VIEW_BANK_DETAILS = "VIEW_BANK_DETAILS"
+    EDIT_COMPANY_DETAILS = "EDIT_COMPANY_DETAILS"
+    EDIT_BANK_DETAILS = "EDIT_BANK_DETAILS"
+    MANAGE_INVOICES = "MANAGE_INVOICES"
+    VIEW_PAYMENTS = "VIEW_PAYMENTS"
+    RECORD_PAYMENTS = "RECORD_PAYMENTS"
+    MANAGE_DEPOSITS = "MANAGE_DEPOSITS"
+    VIEW_REPORTS = "VIEW_REPORTS"
+    EXPORT_REPORTS = "EXPORT_REPORTS"
 
 
 class OccupancyStatus(StrEnum):
@@ -509,6 +528,23 @@ class PaymentStatus(StrEnum):
     VERIFIED = "VERIFIED"
     REJECTED = "REJECTED"
     REVERSED = "REVERSED"
+
+
+class PaymentPurpose(StrEnum):
+    """What a payment is for (migration 0043). INVOICE pays invoices; ADVANCE is paid ahead
+    and applied to invoices later; SECURITY_DEPOSIT is held and refundable, and is never
+    allocated to an invoice (a deposit is not rent)."""
+
+    INVOICE = "INVOICE"
+    ADVANCE = "ADVANCE"
+    SECURITY_DEPOSIT = "SECURITY_DEPOSIT"
+
+
+class DepositAdjustmentKind(StrEnum):
+    """What happened to (part of) a security deposit received (migration 0043)."""
+
+    REFUNDED = "REFUNDED"
+    RETAINED = "RETAINED"
 
 
 class PaymentMethod(StrEnum):

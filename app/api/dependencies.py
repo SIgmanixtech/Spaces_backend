@@ -12,7 +12,7 @@ from app.core.config import Settings, get_settings
 from app.core.errors import ForbiddenError, UnauthorizedError
 from app.core.security import TokenVerifier
 from app.db.session import get_db
-from app.models.enums import UserRole
+from app.models.enums import Permission, UserRole
 from app.models.user import AppUser
 from app.schemas.common import ListQuery
 
@@ -85,6 +85,28 @@ def require_roles(*roles: UserRole) -> Callable[[AppUser], AppUser]:
 
 
 CurrentAdmin = Annotated[AppUser, Depends(require_roles(UserRole.ADMIN))]
+
+
+def require_permission(*permissions: Permission) -> Callable[[AppUser], AppUser]:
+    """An administrator, or a team member granted every one of `permissions` (22 Dec 2026).
+    Everything not behind one of these stays administrators only."""
+
+    def dependency(user: CurrentUser) -> AppUser:
+        if not all(user.can(p) for p in permissions):
+            raise ForbiddenError("You do not have permission to perform this action.")
+        return user
+
+    return dependency
+
+
+CanViewAccounts = Annotated[AppUser, Depends(require_permission(Permission.VIEW_ACCOUNTS))]
+CanEditCompany = Annotated[AppUser, Depends(require_permission(Permission.EDIT_COMPANY_DETAILS))]
+CanManageInvoices = Annotated[AppUser, Depends(require_permission(Permission.MANAGE_INVOICES))]
+CanViewPayments = Annotated[AppUser, Depends(require_permission(Permission.VIEW_PAYMENTS))]
+CanRecordPayments = Annotated[AppUser, Depends(require_permission(Permission.RECORD_PAYMENTS))]
+CanManageDeposits = Annotated[AppUser, Depends(require_permission(Permission.MANAGE_DEPOSITS))]
+CanViewReports = Annotated[AppUser, Depends(require_permission(Permission.VIEW_REPORTS))]
+CanExportReports = Annotated[AppUser, Depends(require_permission(Permission.EXPORT_REPORTS))]
 
 
 def require_active_customer(user: CurrentUser, session: DbSession) -> AppUser:

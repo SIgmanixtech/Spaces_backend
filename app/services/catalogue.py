@@ -113,6 +113,20 @@ def _lowest(prices: list[PublicPrice]) -> FreeSpacePrice | None:
     return best
 
 
+def _priced_within(
+    prices: list[PublicPrice], period: BillingPeriod | None, ceiling: float | None
+) -> bool:
+    """Has an approved price for `period` (any online period when omitted) at or under
+    `ceiling` (any amount when omitted)."""
+    return any(
+        p.estimate is not None
+        and p.billing_period != BillingPeriod.CUSTOM
+        and (period is None or p.billing_period == period)
+        and (ceiling is None or p.estimate.recurring_total <= ceiling)
+        for p in prices
+    )
+
+
 def drawn_elements(meta: dict[str, Any] | None) -> list[LayoutElement]:
     """The layout's drawn furniture; anything stored that is not a valid item is left out."""
     found = []
@@ -154,6 +168,8 @@ class CatalogueService:
         amenity: str | None = None,
         billing_period: BillingPeriod | None = None,
         max_price: float | None = None,
+        min_area: float | None = None,
+        bookable_only: bool = False,
         sort: str = "name",
     ) -> tuple[list[PublicPropertyCard], int]:
         if sort not in SORTS:
@@ -193,6 +209,10 @@ class CatalogueService:
             if space_type and space_type not in card.space_types:
                 return False
             if min_capacity and (card.max_capacity or 0) < min_capacity:
+                return False
+            if min_area and (card.space_area_max_sqft or 0) < min_area:
+                return False
+            if bookable_only and card.offer != "BOOKABLE":
                 return False
             prices = [
                 p
@@ -253,6 +273,7 @@ class CatalogueService:
         out = []
         for prop in props:
             rentable = [s for s in spaces[prop.id] if is_priceable(s)]
+            areas = [float(s.area_sqft) for s in rentable if s.area_sqft]
             starting, priced = self._pricing_summary(prop)
             bookable = [
                 s
@@ -279,6 +300,10 @@ class CatalogueService:
                     starting_prices=starting,
                     offer="BOOKABLE" if bookable else "ENQUIRY",
                     bookable_spaces=len(bookable),
+                    rentable_spaces=len(rentable),
+                    area_sqft=float(prop.area_sqft) if prop.area_sqft is not None else None,
+                    space_area_min_sqft=min(areas, default=None),
+                    space_area_max_sqft=max(areas, default=None),
                 )
             )
         return out
@@ -316,7 +341,6 @@ class CatalogueService:
             postal_code=prop.postal_code,
             latitude=float(prop.latitude) if prop.latitude is not None else None,
             longitude=float(prop.longitude) if prop.longitude is not None else None,
-            area_sqft=float(prop.area_sqft) if prop.area_sqft is not None else None,
             bookable=prop.status == PropertyStatus.ACTIVE,
             buildings=[
                 PublicBuilding(
@@ -429,6 +453,9 @@ class CatalogueService:
         min_capacity: int | None = None,
         city: str | None = None,
         search: str | None = None,
+        min_area: float | None = None,
+        billing_period: BillingPeriod | None = None,
+        max_price: float | None = None,
     ) -> FreeSpaces:
         """Every rentable space free for the whole range, on every listed property, grouped
         by floor. A space held itself, or inside a held floor or portion, is left out."""
@@ -481,6 +508,12 @@ class CatalogueService:
                     if space_type is not None and s.space_type != space_type:
                         continue
                     if min_capacity is not None and (s.capacity or 0) < min_capacity:
+                        continue
+                    if min_area is not None and float(s.area_sqft or 0) < min_area:
+                        continue
+                    if (billing_period or max_price is not None) and not _priced_within(
+                        prices.get(s.id, []), billing_period, max_price
+                    ):
                         continue
                     maybe_held = s.id in held or any(a in held for a in chain(parents, s.id))
                     if not self._status(

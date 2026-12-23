@@ -5,7 +5,7 @@ from fastapi import APIRouter, Depends, Form, Query, Response, UploadFile
 from fastapi.exceptions import RequestValidationError
 from pydantic import ValidationError
 
-from app.api.dependencies import CurrentAdmin, DbSession, ListParams
+from app.api.dependencies import CanViewAccounts, CurrentAdmin, DbSession, ListParams
 from app.api.responses import CONFLICT, NOT_FOUND, PROTECTED, _error
 from app.api.v1.endpoints.files import Storage, StorageFactory
 from app.models.enums import OccupancyStatus, TenantStatus
@@ -50,7 +50,7 @@ occupancy_router = APIRouter(
 
 @router.get("", response_model=Page[TenantRead], summary="List tenants")
 def list_tenants(
-    admin: CurrentAdmin,
+    admin: CanViewAccounts,
     session: DbSession,
     query: ListParams,
     status: TenantStatus | None = None,
@@ -222,7 +222,7 @@ def invite_to_client_app(
 
 
 @router.get("/{tenant_id}", response_model=TenantRead, responses=NOT_FOUND, summary="Get a tenant")
-def get_tenant(admin: CurrentAdmin, session: DbSession, tenant_id: uuid.UUID) -> TenantRead:
+def get_tenant(admin: CanViewAccounts, session: DbSession, tenant_id: uuid.UUID) -> TenantRead:
     service = TenantService(session, admin)
     return service.to_read([service.get(tenant_id)])[0]
 

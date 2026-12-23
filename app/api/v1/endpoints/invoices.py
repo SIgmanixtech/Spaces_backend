@@ -8,11 +8,18 @@ from typing import Annotated, Literal
 
 from fastapi import APIRouter, Query, Response, UploadFile
 
-from app.api.dependencies import CurrentAdmin, DbSession, ListParams
+from app.api.dependencies import (
+    CanManageInvoices,
+    CanRecordPayments,
+    CanViewAccounts,
+    CanViewPayments,
+    DbSession,
+    ListParams,
+)
 from app.api.responses import NOT_FOUND, PROTECTED, _error
 from app.api.v1.endpoints.files import Storage, StorageFactory
 from app.core.errors import ConflictError
-from app.models.enums import InvoiceStatus, PaymentStatus
+from app.models.enums import InvoiceStatus, PaymentPurpose, PaymentStatus
 from app.schemas.agreement import LinkRead
 from app.schemas.common import Page
 from app.schemas.invoice import (
@@ -80,15 +87,22 @@ def pdf_response(reference: str, data: bytes) -> Response:
 
 @router.get("/invoices", response_model=Page[InvoiceRead], summary="Invoices")
 def list_invoices(
-    admin: CurrentAdmin,
+    admin: CanViewAccounts,
     session: DbSession,
     query: ListParams,
     account_id: uuid.UUID | None = None,
     status: InvoiceStatus | None = None,
+    issuer_profile_id: uuid.UUID | None = None,
+    unpaid: bool = False,
 ) -> Page[InvoiceRead]:
-    """Newest first. `search` matches the reference, tenant and company."""
+    """Newest first. `search` matches the reference, tenant and company. `issuer_profile_id`:
+    issued by that billing entity. `unpaid`: issued, with something left to pay."""
     items, total = InvoiceService(session, admin).invoices(
-        query, account_id=account_id, status=status
+        query,
+        account_id=account_id,
+        status=status,
+        issuer_profile_id=issuer_profile_id,
+        unpaid=unpaid,
     )
     return Page(items=items, total=total, page=query.page, page_size=query.page_size)
 
@@ -100,7 +114,9 @@ def list_invoices(
     responses={**NOT_FOUND, **BAD},
     summary="Draft an invoice",
 )
-def create_invoice(admin: CurrentAdmin, session: DbSession, body: InvoiceCreate) -> InvoiceRead:
+def create_invoice(
+    admin: CanManageInvoices, session: DbSession, body: InvoiceCreate
+) -> InvoiceRead:
     return InvoiceService(session, admin).create(body.model_dump())
 
 
@@ -111,7 +127,7 @@ def create_invoice(admin: CurrentAdmin, session: DbSession, body: InvoiceCreate)
     summary="Work out an invoice from a contract, without saving it",
 )
 def preview_generated_invoice(
-    admin: CurrentAdmin, session: DbSession, body: InvoiceGenerate
+    admin: CanManageInvoices, session: DbSession, body: InvoiceGenerate
 ) -> InvoicePreview:
     """The amounts, GST, total and the issuer's full details, as the draft would have them,
     and what would stop it being issued. Saves nothing."""
@@ -125,7 +141,9 @@ def preview_generated_invoice(
     responses={**NOT_FOUND, **STEP},
     summary="Make the draft invoice for a contract, fee and billing period",
 )
-def generate_invoice(admin: CurrentAdmin, session: DbSession, body: InvoiceGenerate) -> InvoiceRead:
+def generate_invoice(
+    admin: CanManageInvoices, session: DbSession, body: InvoiceGenerate
+) -> InvoiceRead:
     """Worked out as the automatic drafts are; a period's fee is drafted once. Never
     issued or emailed: an admin issues it."""
     return InvoiceGeneration(session, admin).create(body)
@@ -136,7 +154,7 @@ def generate_invoice(admin: CurrentAdmin, session: DbSession, body: InvoiceGener
     response_model=MonthlyDraftsResult,
     summary="Make the missing monthly drafts now",
 )
-def make_monthly_drafts(admin: CurrentAdmin, session: DbSession) -> MonthlyDraftsResult:
+def make_monthly_drafts(admin: CanManageInvoices, session: DbSession) -> MonthlyDraftsResult:
     """One draft per active contract for its current month; safe to repeat. Contracts
     that were not drafted are listed with the reason. Nothing is issued."""
     return MonthlyDrafts(session, admin).run()
@@ -149,7 +167,7 @@ def make_monthly_drafts(admin: CurrentAdmin, session: DbSession) -> MonthlyDraft
     summary="An invoice as a PDF",
 )
 def invoice_pdf(
-    admin: CurrentAdmin, session: DbSession, storage: StorageFactory, invoice_id: uuid.UUID
+    admin: CanViewAccounts, session: DbSession, storage: StorageFactory, invoice_id: uuid.UUID
 ) -> Response:
     """A draft or cancelled invoice is marked as such on every page."""
     return pdf_response(*InvoiceService(session, admin).pdf(invoice_id, storage))
@@ -161,7 +179,7 @@ def invoice_pdf(
     summary="Invoices by company, property, customer, financial year and month",
 )
 def account_ledger(
-    admin: CurrentAdmin,
+    admin: CanViewAccounts,
     session: DbSession,
     company_id: uuid.UUID | None = None,
     property_id: uuid.UUID | None = None,
@@ -190,7 +208,7 @@ def account_ledger(
     summary="One page of invoices, filtered on the server, with the totals of all that match",
 )
 def invoice_ledger(
-    admin: CurrentAdmin,
+    admin: CanViewAccounts,
     session: DbSession,
     property_id: uuid.UUID | None = None,
     tenant_id: uuid.UUID | None = None,
@@ -235,7 +253,9 @@ def invoice_ledger(
     response_model=list[PropertyInvoiceSummary],
     summary="Invoices page, level 1: every property, with or without invoices",
 )
-def navigator_properties(admin: CurrentAdmin, session: DbSession) -> list[PropertyInvoiceSummary]:
+def navigator_properties(
+    admin: CanViewAccounts, session: DbSession
+) -> list[PropertyInvoiceSummary]:
     return [PropertyInvoiceSummary.model_validate(r) for r in property_summaries(session)]
 
 
@@ -246,7 +266,7 @@ def navigator_properties(admin: CurrentAdmin, session: DbSession) -> list[Proper
     summary="Invoices page, level 2: the tenants of a property, through contracts or invoices",
 )
 def navigator_tenants(
-    admin: CurrentAdmin, session: DbSession, property_id: uuid.UUID
+    admin: CanViewAccounts, session: DbSession, property_id: uuid.UUID
 ) -> list[TenantInvoiceSummary]:
     return [TenantInvoiceSummary.model_validate(r) for r in tenant_summaries(session, property_id)]
 
@@ -257,7 +277,7 @@ def navigator_tenants(
     summary="Invoices page, levels 3 and 4: financial years (April to March) and months",
 )
 def navigator_periods(
-    admin: CurrentAdmin, session: DbSession, property_id: uuid.UUID, tenant_id: uuid.UUID
+    admin: CanViewAccounts, session: DbSession, property_id: uuid.UUID, tenant_id: uuid.UUID
 ) -> list[YearTally]:
     return [YearTally.model_validate(r) for r in periods(session, property_id, tenant_id)]
 
@@ -268,7 +288,7 @@ def navigator_periods(
     summary="Expected charges against billed, issued and paid, per contract, for a month",
 )
 def billing_month_view(
-    admin: CurrentAdmin,
+    admin: CanViewAccounts,
     session: DbSession,
     month: Annotated[str, Query(pattern=r"^[0-9]{4}-(0[1-9]|1[0-2])$")],
     property_id: uuid.UUID | None = None,
@@ -282,7 +302,7 @@ def billing_month_view(
     response_model=CleanupPreview,
     summary="Every invoice, and which drafts may be unwanted (a dry run)",
 )
-def invoice_cleanup_preview(admin: CurrentAdmin, session: DbSession) -> CleanupPreview:
+def invoice_cleanup_preview(admin: CanManageInvoices, session: DbSession) -> CleanupPreview:
     """Nothing changes. Only a draft made by hand can be deleted; an automatic draft is
     cancelled with a reason; an issued invoice is cancelled, never deleted."""
     return CleanupPreview.model_validate(InvoiceCleanup(session, admin).preview())
@@ -295,7 +315,7 @@ def invoice_cleanup_preview(admin: CurrentAdmin, session: DbSession) -> CleanupP
     summary="Delete a draft made by hand (type its reference to confirm)",
 )
 def delete_draft_invoice(
-    admin: CurrentAdmin, session: DbSession, invoice_id: uuid.UUID, body: DeleteDraft
+    admin: CanManageInvoices, session: DbSession, invoice_id: uuid.UUID, body: DeleteDraft
 ) -> Response:
     InvoiceCleanup(session, admin).delete_draft(invoice_id, body.confirm)
     return Response(status_code=204)
@@ -304,7 +324,7 @@ def delete_draft_invoice(
 @router.get(
     "/invoices/{invoice_id}", response_model=InvoiceRead, responses=NOT_FOUND, summary="An invoice"
 )
-def get_invoice(admin: CurrentAdmin, session: DbSession, invoice_id: uuid.UUID) -> InvoiceRead:
+def get_invoice(admin: CanViewAccounts, session: DbSession, invoice_id: uuid.UUID) -> InvoiceRead:
     return InvoiceService(session, admin).get(invoice_id)
 
 
@@ -315,7 +335,7 @@ def get_invoice(admin: CurrentAdmin, session: DbSession, invoice_id: uuid.UUID) 
     summary="Edit a draft invoice",
 )
 def update_invoice(
-    admin: CurrentAdmin, session: DbSession, invoice_id: uuid.UUID, body: InvoiceUpdate
+    admin: CanManageInvoices, session: DbSession, invoice_id: uuid.UUID, body: InvoiceUpdate
 ) -> InvoiceRead:
     return InvoiceService(session, admin).update(invoice_id, body.model_dump(exclude_unset=True))
 
@@ -327,7 +347,7 @@ def update_invoice(
     summary="Set a draft invoice's lines",
 )
 def set_lines(
-    admin: CurrentAdmin, session: DbSession, invoice_id: uuid.UUID, body: InvoiceLines
+    admin: CanManageInvoices, session: DbSession, invoice_id: uuid.UUID, body: InvoiceLines
 ) -> InvoiceRead:
     """Space Fee, Maintenance Fee and Reimbursement Fee lines, amounts as entered. A
     Reimbursement Fee line may bill a reviewed expense, once, at its reviewed amount."""
@@ -343,7 +363,7 @@ def set_lines(
     summary="Lines suggested from the contract and reviewed expenses",
 )
 def suggestions(
-    admin: CurrentAdmin, session: DbSession, invoice_id: uuid.UUID
+    admin: CanManageInvoices, session: DbSession, invoice_id: uuid.UUID
 ) -> list[LineSuggestion]:
     """Read-only: the contract's agreed monthly rent and reviewed expenses not yet invoiced."""
     return InvoiceService(session, admin).suggestions(invoice_id)
@@ -356,7 +376,7 @@ def suggestions(
     summary="Issue a draft invoice",
 )
 def issue_invoice(
-    admin: CurrentAdmin, session: DbSession, storage: StorageFactory, invoice_id: uuid.UUID
+    admin: CanManageInvoices, session: DbSession, storage: StorageFactory, invoice_id: uuid.UUID
 ) -> InvoiceRead:
     """The admin's approval. Saves its PDF; never emails it (14 Dec 2026): an admin sends it
     with /email."""
@@ -370,7 +390,7 @@ def issue_invoice(
     summary="Email an issued invoice to its tenant (again)",
 )
 def email_invoice_again(
-    admin: CurrentAdmin, session: DbSession, storage: StorageFactory, invoice_id: uuid.UUID
+    admin: CanManageInvoices, session: DbSession, storage: StorageFactory, invoice_id: uuid.UUID
 ) -> InvoiceEmailResult:
     """The PDF to the tenant's email address. Recorded in the invoice's history."""
     if not email_configured():
@@ -387,7 +407,7 @@ def email_invoice_again(
     summary="Split a draft half and half between two billers",
 )
 def split_invoice(
-    admin: CurrentAdmin, session: DbSession, invoice_id: uuid.UUID, body: InvoiceSplit
+    admin: CanManageInvoices, session: DbSession, invoice_id: uuid.UUID, body: InvoiceSplit
 ) -> list[InvoiceRead]:
     """This draft keeps half; a new draft for the other biller gets the other half. The two
     add up to the original. Nothing is issued or sent."""
@@ -401,7 +421,7 @@ def split_invoice(
     summary="Cancel an invoice (with a reason)",
 )
 def cancel_invoice(
-    admin: CurrentAdmin, session: DbSession, invoice_id: uuid.UUID, body: Reason
+    admin: CanManageInvoices, session: DbSession, invoice_id: uuid.UUID, body: Reason
 ) -> InvoiceRead:
     """Not while a payment is recorded or verified. Releases billed expenses."""
     return InvoiceService(session, admin).cancel(invoice_id, body.reason)
@@ -415,7 +435,7 @@ def cancel_invoice(
     summary="Record a payment against an invoice",
 )
 def record_payment(
-    admin: CurrentAdmin, session: DbSession, invoice_id: uuid.UUID, body: PaymentCreate
+    admin: CanRecordPayments, session: DbSession, invoice_id: uuid.UUID, body: PaymentCreate
 ) -> PaymentRead:
     """It counts once verified. Never more than is left to pay; a reference only once."""
     return InvoiceService(session, admin).record_payment(invoice_id, body.model_dump())
@@ -423,17 +443,26 @@ def record_payment(
 
 @router.get("/payments", response_model=Page[PaymentRead], summary="Payments")
 def list_payments(
-    admin: CurrentAdmin,
+    admin: CanViewPayments,
     session: DbSession,
     query: ListParams,
     account_id: uuid.UUID | None = None,
     invoice_id: uuid.UUID | None = None,
     status: PaymentStatus | None = None,
     unallocated: bool = False,
+    purpose: PaymentPurpose | None = None,
+    company_profile_id: uuid.UUID | None = None,
 ) -> Page[PaymentRead]:
-    """``unallocated``: recorded or verified payments with money not allocated yet."""
+    """``unallocated``: recorded or verified payments with money not allocated yet (never a
+    security deposit). ``purpose``: invoice payments, advances or security deposits."""
     items, total = PaymentService(session, admin).list(
-        query, account_id=account_id, invoice_id=invoice_id, status=status, unallocated=unallocated
+        query,
+        account_id=account_id,
+        invoice_id=invoice_id,
+        status=status,
+        unallocated=unallocated,
+        purpose=purpose,
+        company_profile_id=company_profile_id,
     )
     return Page(items=items, total=total, page=query.page, page_size=query.page_size)
 
@@ -444,7 +473,9 @@ def list_payments(
     responses={**NOT_FOUND, **STEP},
     summary="Verify a recorded payment",
 )
-def verify_payment(admin: CurrentAdmin, session: DbSession, payment_id: uuid.UUID) -> PaymentRead:
+def verify_payment(
+    admin: CanRecordPayments, session: DbSession, payment_id: uuid.UUID
+) -> PaymentRead:
     return PaymentService(session, admin).verify(payment_id)
 
 
@@ -455,7 +486,7 @@ def verify_payment(admin: CurrentAdmin, session: DbSession, payment_id: uuid.UUI
     summary="Reject a recorded payment (with a reason)",
 )
 def reject_payment(
-    admin: CurrentAdmin, session: DbSession, payment_id: uuid.UUID, body: Reason
+    admin: CanRecordPayments, session: DbSession, payment_id: uuid.UUID, body: Reason
 ) -> PaymentRead:
     return PaymentService(session, admin).reject(payment_id, body.reason)
 
@@ -468,7 +499,7 @@ def reject_payment(
     summary="Record a payment for an account, allocated now or later",
 )
 def record_account_payment(
-    admin: CurrentAdmin, session: DbSession, account_id: uuid.UUID, body: AccountPaymentCreate
+    admin: CanRecordPayments, session: DbSession, account_id: uuid.UUID, body: AccountPaymentCreate
 ) -> PaymentRead:
     """It counts once verified. Allocations never exceed the payment or what an invoice has
     left; money not allocated is kept apart and never taken off what is owed."""
@@ -481,7 +512,7 @@ def record_account_payment(
 @router.get(
     "/payments/{payment_id}", response_model=PaymentRead, responses=NOT_FOUND, summary="A payment"
 )
-def get_payment(admin: CurrentAdmin, session: DbSession, payment_id: uuid.UUID) -> PaymentRead:
+def get_payment(admin: CanViewPayments, session: DbSession, payment_id: uuid.UUID) -> PaymentRead:
     return PaymentService(session, admin).get(payment_id)
 
 
@@ -493,7 +524,7 @@ def get_payment(admin: CurrentAdmin, session: DbSession, payment_id: uuid.UUID) 
     summary="Allocate part of a payment to an invoice",
 )
 def allocate_payment(
-    admin: CurrentAdmin, session: DbSession, payment_id: uuid.UUID, body: Allocate
+    admin: CanRecordPayments, session: DbSession, payment_id: uuid.UUID, body: Allocate
 ) -> PaymentRead:
     return PaymentService(session, admin).allocate(payment_id, body.invoice_id, body.amount)
 
@@ -505,7 +536,7 @@ def allocate_payment(
     summary="Remove an allocation (with a reason); it is kept as history",
 )
 def remove_allocation(
-    admin: CurrentAdmin, session: DbSession, allocation_id: uuid.UUID, body: Reason
+    admin: CanRecordPayments, session: DbSession, allocation_id: uuid.UUID, body: Reason
 ) -> PaymentRead:
     return PaymentService(session, admin).remove_allocation(allocation_id, body.reason)
 
@@ -517,7 +548,7 @@ def remove_allocation(
     summary="Reverse a verified payment that did not stay received (with a reason)",
 )
 def reverse_payment(
-    admin: CurrentAdmin, session: DbSession, payment_id: uuid.UUID, body: Reason
+    admin: CanRecordPayments, session: DbSession, payment_id: uuid.UUID, body: Reason
 ) -> PaymentRead:
     """Its invoices are owed again. It is never deleted."""
     return PaymentService(session, admin).reverse(payment_id, body.reason)
@@ -530,7 +561,7 @@ def reverse_payment(
     summary="Add or replace the proof of payment (until it is verified)",
 )
 def put_payment_proof(
-    admin: CurrentAdmin,
+    admin: CanRecordPayments,
     session: DbSession,
     storage: Storage,
     payment_id: uuid.UUID,
@@ -548,7 +579,7 @@ def put_payment_proof(
     summary="A short-lived link to the proof of payment",
 )
 def get_payment_proof(
-    admin: CurrentAdmin, session: DbSession, storage: Storage, payment_id: uuid.UUID
+    admin: CanViewPayments, session: DbSession, storage: Storage, payment_id: uuid.UUID
 ) -> LinkRead:
     return LinkRead(
         url=PaymentService(session, admin).proof_link(payment_id, storage), expires_in=LINK_SECONDS
@@ -557,7 +588,7 @@ def get_payment_proof(
 
 @router.get("/billing/balances", response_model=list[BalanceRead], summary="Balances by account")
 def balances(
-    admin: CurrentAdmin, session: DbSession, account_id: uuid.UUID | None = None
+    admin: CanViewAccounts, session: DbSession, account_id: uuid.UUID | None = None
 ) -> list[BalanceRead]:
     """Issued minus verified, per account and currency. Deposits are shown apart."""
     return InvoiceService(session, admin).balances(account_id)
@@ -565,7 +596,7 @@ def balances(
 
 @router.get("/billing/deposits", response_model=list[DepositRow], summary="Security deposits")
 def deposits(
-    admin: CurrentAdmin, session: DbSession, account_id: uuid.UUID | None = None
+    admin: CanViewAccounts, session: DbSession, account_id: uuid.UUID | None = None
 ) -> list[DepositRow]:
     """Agreed in approved contracts; held for the tenant, never revenue (BR-030)."""
     return InvoiceService(session, admin).deposits(account_id)
@@ -577,6 +608,6 @@ def deposits(
     summary="Spaces held and current bookings by account",
 )
 def spaces_and_bookings(
-    admin: CurrentAdmin, session: DbSession, account_id: uuid.UUID | None = None
+    admin: CanViewAccounts, session: DbSession, account_id: uuid.UUID | None = None
 ) -> list[SpaceBookingRow]:
     return InvoiceService(session, admin).spaces_and_bookings(account_id)

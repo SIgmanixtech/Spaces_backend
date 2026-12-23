@@ -10,7 +10,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, Query
 
-from app.api.dependencies import CurrentAdmin, DbSession, ListParams
+from app.api.dependencies import CanViewAccounts, DbSession, ListParams
 from app.api.responses import NOT_FOUND, PROTECTED
 from app.schemas.account import AccountRead, AccountSummary
 from app.schemas.common import Page, ReadSchema
@@ -25,7 +25,7 @@ class TenantAccount(ReadSchema):
 
 @router.get("", response_model=Page[AccountSummary], summary="Tenant accounts")
 def list_accounts(
-    admin: CurrentAdmin,
+    admin: CanViewAccounts,
     session: DbSession,
     query: ListParams,
     property_id: Annotated[
@@ -43,14 +43,14 @@ def list_accounts(
     summary="The account of one tenant, if it has one",
 )
 def account_of_tenant(
-    admin: CurrentAdmin, session: DbSession, tenant_id: uuid.UUID
+    admin: CanViewAccounts, session: DbSession, tenant_id: uuid.UUID
 ) -> TenantAccount:
     """Null until the tenant has a completed contract."""
     return TenantAccount(account_id=AccountService(session, admin).for_tenant(tenant_id))
 
 
 @router.get("/{account_id}", response_model=AccountRead, responses=NOT_FOUND, summary="One account")
-def get_account(admin: CurrentAdmin, session: DbSession, account_id: uuid.UUID) -> AccountRead:
+def get_account(admin: CanViewAccounts, session: DbSession, account_id: uuid.UUID) -> AccountRead:
     """Contracts (the same records as CRM), spaces held, agreed deposits (held, not
     revenue), reimbursement terms and expenses, and what is not available yet and why."""
     return AccountService(session, admin).get(account_id)

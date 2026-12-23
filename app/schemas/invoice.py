@@ -13,6 +13,7 @@ from app.models.enums import (
     ChargeCategory,
     InvoiceStatus,
     PaymentMethod,
+    PaymentPurpose,
     PaymentStatus,
     TaxTreatment,
 )
@@ -255,6 +256,17 @@ class PaymentCreate(InputSchema):
         default=None, max_length=100, description="Bank / UPI reference or cheque number."
     )
     notes: str | None = Field(default=None, max_length=2000)
+    purpose: PaymentPurpose = Field(
+        default=PaymentPurpose.INVOICE,
+        description="INVOICE pays invoices; ADVANCE is applied to invoices later; "
+        "SECURITY_DEPOSIT is held and refundable, and never pays an invoice.",
+    )
+    company_profile_id: uuid.UUID | None = Field(
+        default=None, description="The billing entity whose account received it."
+    )
+    contract_id: uuid.UUID | None = Field(
+        default=None, description="The contract it is for. Needed for a security deposit."
+    )
 
 
 class AccountPaymentCreate(PaymentCreate):
@@ -286,6 +298,11 @@ class PaymentRead(ReadSchema):
     currency: str
     paid_on: date
     method: PaymentMethod
+    purpose: PaymentPurpose = PaymentPurpose.INVOICE
+    company_profile_id: uuid.UUID | None = None
+    company_name: str | None = None
+    contract_id: uuid.UUID | None = None
+    contract_reference: str | None = None
     external_reference: str | None
     status: PaymentStatus = Field(
         description="RECORDED: pending verification, not counted. VERIFIED: counted. "

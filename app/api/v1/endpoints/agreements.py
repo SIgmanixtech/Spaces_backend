@@ -15,7 +15,7 @@ from fastapi import APIRouter, Form, UploadFile
 from pydantic import TypeAdapter, ValidationError
 from sqlalchemy import select
 
-from app.api.dependencies import CurrentAdmin, DbSession
+from app.api.dependencies import CanViewAccounts, CurrentAdmin, DbSession
 from app.api.responses import NOT_FOUND, PROTECTED, _error
 from app.api.v1.endpoints.files import Storage
 from app.core.errors import BadRequestError
@@ -370,7 +370,7 @@ def download_template(
     summary="The contract's agreement: type, template, details, values and documents",
 )
 def contract_agreement(
-    admin: CurrentAdmin, session: DbSession, contract_id: uuid.UUID
+    admin: CanViewAccounts, session: DbSession, contract_id: uuid.UUID
 ) -> AdminAgreementRead:
     """Can be prepared while the contract is PENDING (Phase 4B)."""
     contract = require(session, TenantOccupancy, contract_id, "Contract")
@@ -476,7 +476,7 @@ def preview_agreement(
     summary="Read a stored agreement",
 )
 def preview_document(
-    admin: CurrentAdmin, session: DbSession, storage: Storage, document_id: uuid.UUID
+    admin: CanViewAccounts, session: DbSession, storage: Storage, document_id: uuid.UUID
 ) -> DocumentPreview:
     document = require(session, ContractDocument, document_id, "Document")
     blocks = AgreementService(session, admin, storage).document_preview(document)
@@ -574,7 +574,7 @@ for _path, _to, _summary in (
     summary="A short-lived link to a generated agreement",
 )
 def download_document(
-    admin: CurrentAdmin, session: DbSession, storage: Storage, document_id: uuid.UUID
+    admin: CanViewAccounts, session: DbSession, storage: Storage, document_id: uuid.UUID
 ) -> LinkRead:
     document = require(session, ContractDocument, document_id, "Document")
     return LinkRead(
@@ -663,7 +663,7 @@ def replace_signed_copy(
     summary="Every signed copy of a document, newest first (replaced ones included)",
 )
 def list_signed_copies(
-    admin: CurrentAdmin, session: DbSession, document_id: uuid.UUID
+    admin: CanViewAccounts, session: DbSession, document_id: uuid.UUID
 ) -> list[SignedCopyRead]:
     require(session, ContractDocument, document_id, "Document")
     return [
@@ -679,7 +679,7 @@ def list_signed_copies(
     summary="A short-lived link to a signed copy",
 )
 def download_signed_copy(
-    admin: CurrentAdmin, session: DbSession, storage: Storage, copy_id: uuid.UUID
+    admin: CanViewAccounts, session: DbSession, storage: Storage, copy_id: uuid.UUID
 ) -> LinkRead:
     return LinkRead(
         url=AgreementService(session, admin, storage).signed_copy_link(copy_id), expires_in=300

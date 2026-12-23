@@ -203,6 +203,12 @@ def test_filters_use_backend_data(hub: dict) -> None:
     assert count(billing_period="DAILY", max_price=499) == 0
     assert count(billing_period="WEEKLY") == 0
     assert count(city="hyder") == 1 and count(city="Pune") == 0
+    # Area: the largest rentable space recorded (two 1,650 sq ft portions here).
+    assert count(min_area=1650) == 1 and count(min_area=1651) == 0
+    assert count(bookable_only=True) == 1
+    card = anonymous.get(f"{PUBLIC}/properties").json()["items"][0]
+    assert card["space_area_max_sqft"] == 1650.0
+    assert card["rentable_spaces"] >= card["bookable_spaces"] > 0
 
 
 def test_detail_and_floor_plan_show_hierarchy_geometry_and_prices(hub: dict) -> None:
@@ -800,6 +806,11 @@ def test_free_spaces_lists_only_what_can_be_taken_by_floor(
     seat = next(s for f in everything["floors"] for s in f["spaces"] if s["name"] == "Seat 1")
     assert seat["inside"] == "Open Bay" and seat["bookable"] is True
     assert seat["from_price"] == {"billing_period": "HOURLY", "amount": 100.0, "currency": "INR"}
+    # Area and budget are filtered by the server, from the recorded area and approved prices.
+    assert set(names(free(min_area=1650))) == {"Portion 5A", "Portion 5B"}
+    assert "Seat 1" in names(free(billing_period="HOURLY", max_price=100))
+    assert "Seat 1" not in names(free(billing_period="HOURLY", max_price=99))
+    assert "Seat 1" not in names(free(billing_period="WEEKLY"))
 
     # A request for Seat 1 reserves nothing: everything is still free.
     seat_request = book(priya, hub["seat1"])

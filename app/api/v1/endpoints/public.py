@@ -71,6 +71,12 @@ def list_properties(
     amenity: Annotated[str | None, Query(max_length=120)] = None,
     billing_period: BillingPeriod | None = None,
     max_price: Annotated[float | None, Query(ge=0)] = None,
+    min_area: Annotated[
+        float | None, Query(ge=0, description="Has a rentable space at least this big (sq ft).")
+    ] = None,
+    bookable_only: Annotated[
+        bool, Query(description="Only properties with a space bookable online now.")
+    ] = False,
     sort: Annotated[
         str,
         Query(description="`name`, `newest`, or `price` (lowest first; needs billing_period)."),
@@ -87,6 +93,8 @@ def list_properties(
         amenity=amenity,
         billing_period=billing_period,
         max_price=max_price,
+        min_area=min_area,
+        bookable_only=bookable_only,
         sort=sort,
     )
     return Page(items=items, total=total, page=query.page, page_size=query.page_size)
@@ -177,6 +185,11 @@ def free_spaces(
     min_capacity: Annotated[int | None, Query(ge=1)] = None,
     city: str | None = None,
     search: Annotated[str | None, Query(max_length=100)] = None,
+    min_area: Annotated[float | None, Query(ge=0, description="Square feet at least.")] = None,
+    billing_period: BillingPeriod | None = None,
+    max_price: Annotated[
+        float | None, Query(ge=0, description="Price for billing_period (any) at most.")
+    ] = None,
 ) -> FreeSpaces:
     """Only spaces free for the whole range are listed. A space that is booked, reserved,
     leased or closed, or that sits inside a held floor or portion, is not."""
@@ -187,6 +200,9 @@ def free_spaces(
         min_capacity=min_capacity,
         city=city,
         search=search,
+        min_area=min_area,
+        billing_period=billing_period,
+        max_price=max_price,
     )
 
 

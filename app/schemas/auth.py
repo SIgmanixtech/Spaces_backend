@@ -1,9 +1,9 @@
 import uuid
-from typing import Literal
+from typing import Any, Literal
 
-from pydantic import EmailStr, Field, SecretStr
+from pydantic import EmailStr, Field, SecretStr, model_validator
 
-from app.models.enums import UserRole
+from app.models.enums import Permission, UserRole
 from app.schemas.common import InputSchema, ReadSchema
 
 
@@ -13,6 +13,25 @@ class CurrentUserRead(ReadSchema):
     phone: str | None = None
     full_name: str | None
     role: UserRole
+    permissions: list[Permission] = Field(
+        default_factory=list,
+        description="What this user may do in My Accounts: every permission for an "
+        "administrator, those granted for a team member, none for a customer.",
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _from_user(cls, data: Any) -> Any:
+        if hasattr(data, "can"):  # an AppUser
+            return {
+                "id": data.id,
+                "email": data.email,
+                "phone": data.phone,
+                "full_name": data.full_name,
+                "role": data.role,
+                "permissions": [p for p in Permission if data.can(p)],
+            }
+        return data
 
 
 class LoginRequest(InputSchema):
