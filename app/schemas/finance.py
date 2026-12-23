@@ -37,6 +37,13 @@ class FinanceSummary(ReadSchema):
     deposit_refundable: Decimal
 
 
+class TenantBalance(FinanceSummary):
+    """One tenant's figures, worked out exactly as the summary (same scope and dates)."""
+
+    tenant_id: uuid.UUID
+    tenant_name: str
+
+
 class DepositRow(ReadSchema):
     payment_id: uuid.UUID
     reference: str

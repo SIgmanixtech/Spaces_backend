@@ -32,7 +32,7 @@ from __future__ import annotations
 import hashlib
 import uuid
 from collections import defaultdict
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from typing import Any
 
@@ -41,9 +41,11 @@ from sqlalchemy.orm import Session
 
 from app.core.errors import BadRequestError, ConflictError, NotFoundError
 from app.models.account import Account
+from app.models.booking import Booking
 from app.models.company import CompanyProfile
-from app.models.enums import InvoiceStatus, PaymentPurpose, PaymentStatus
+from app.models.enums import InvoiceStatus, PaymentMethod, PaymentPurpose, PaymentStatus
 from app.models.invoice import DepositAdjustment, Invoice, Payment, PaymentAllocation
+from app.models.property import Property
 from app.models.tenant import Tenant, TenantOccupancy
 from app.models.user import AppUser
 from app.repositories.base import paginate_rows, text_search
@@ -492,7 +494,14 @@ class PaymentService:
         unallocated: bool = False,
         purpose: PaymentPurpose | None = None,
         company_profile_id: uuid.UUID | None = None,
+        tenant_id: uuid.UUID | None = None,
+        property_id: uuid.UUID | None = None,
+        method: PaymentMethod | None = None,
+        paid_from: date | None = None,
+        paid_to: date | None = None,
     ) -> tuple[list[PaymentRead], int]:
+        if paid_from and paid_to and paid_from > paid_to:
+            raise BadRequestError("The start date must be on or before the end date.")
         statement = (
             select(Payment)
             .join(Account, Account.id == Payment.account_id)
@@ -502,9 +511,35 @@ class PaymentService:
             (Payment.account_id, account_id),
             (Payment.status, status),
             (Payment.purpose, purpose),
+            (Account.tenant_id, tenant_id),
+            (Payment.method, method),
         ):
             if value is not None:
                 statement = statement.where(column == value)
+        if paid_from:
+            statement = statement.where(Payment.paid_on >= paid_from)
+        if paid_to:
+            statement = statement.where(Payment.paid_on <= paid_to)
+        if property_id is not None:
+            # For a contract on the property, or applied to an invoice of the property.
+            statement = statement.where(
+                or_(
+                    Payment.contract_id.in_(
+                        select(TenantOccupancy.id).where(TenantOccupancy.property_id == property_id)
+                    ),
+                    Payment.id.in_(
+                        select(PaymentAllocation.payment_id)
+                        .join(Invoice, Invoice.id == PaymentAllocation.invoice_id)
+                        .outerjoin(TenantOccupancy, TenantOccupancy.id == Invoice.contract_id)
+                        .outerjoin(Booking, Booking.id == Invoice.booking_id)
+                        .where(
+                            PaymentAllocation.removed_at.is_(None),
+                            func.coalesce(TenantOccupancy.property_id, Booking.property_id)
+                            == property_id,
+                        )
+                    ),
+                )
+            )
         if company_profile_id is not None:
             # Received by the entity, or applied to one of its invoices: as the balance
             # summary counts them.
@@ -607,6 +642,7 @@ class PaymentService:
                 )
             ).all()
         )
+        places = self._places(payments)
         out = []
         for p in payments:
             rows = [
@@ -646,6 +682,7 @@ class PaymentService:
                     company_name=companies.get(p.company_profile_id),
                     contract_id=p.contract_id,
                     contract_reference=contracts.get(p.contract_id),
+                    property_name=places.get(p.id),
                     external_reference=p.external_reference,
                     status=p.status,
                     notes=p.notes,
@@ -664,6 +701,33 @@ class PaymentService:
                 )
             )
         return out
+
+    def _places(self, payments: list[Payment]) -> dict[uuid.UUID, str]:
+        """The property of each payment: its contract's, else that of the invoices it pays
+        (named only when they are all on one property)."""
+        ids = [p.id for p in payments]
+        found: dict[uuid.UUID, set[str]] = defaultdict(set)
+        for payment_id, name in self.session.execute(
+            select(Payment.id, Property.name)
+            .join(TenantOccupancy, TenantOccupancy.id == Payment.contract_id)
+            .join(Property, Property.id == TenantOccupancy.property_id)
+            .where(Payment.id.in_(ids))
+        ):
+            found[payment_id].add(name)
+        place = func.coalesce(TenantOccupancy.property_id, Booking.property_id)
+        by_invoices: dict[uuid.UUID, set[str]] = defaultdict(set)
+        for payment_id, name in self.session.execute(
+            select(PaymentAllocation.payment_id, Property.name)
+            .join(Invoice, Invoice.id == PaymentAllocation.invoice_id)
+            .outerjoin(TenantOccupancy, TenantOccupancy.id == Invoice.contract_id)
+            .outerjoin(Booking, Booking.id == Invoice.booking_id)
+            .join(Property, Property.id == place)
+            .where(PaymentAllocation.payment_id.in_(ids), PaymentAllocation.removed_at.is_(None))
+        ):
+            by_invoices[payment_id].add(name)
+        for payment_id, names in by_invoices.items():
+            found.setdefault(payment_id, names)
+        return {k: next(iter(v)) for k, v in found.items() if len(v) == 1}
 
 
 def account_unallocated(

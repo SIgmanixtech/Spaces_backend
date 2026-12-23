@@ -13,6 +13,7 @@ from app.api.dependencies import (
     CanExportReports,
     CanManageDeposits,
     CanViewAccounts,
+    CanViewDeposits,
     CanViewReports,
     DbSession,
     ListParams,
@@ -25,6 +26,7 @@ from app.schemas.finance import (
     DepositAdjustmentRead,
     DepositRow,
     FinanceSummary,
+    TenantBalance,
     TransactionRow,
 )
 from app.services.finance import FinanceService, Scope
@@ -64,13 +66,28 @@ def summary(user: CanViewAccounts, session: DbSession, filters: Filters) -> Fina
 
 
 @router.get(
+    "/balances",
+    response_model=Page[TenantBalance],
+    responses=BAD_DATES,
+    summary="Balances per tenant",
+)
+def balances(
+    user: CanViewReports, session: DbSession, query: ListParams, filters: Filters
+) -> Page[TenantBalance]:
+    """Opening balance, billed, paid, outstanding, advances and deposits, per tenant, for the
+    same filters as the summary. `search` matches the tenant's name."""
+    items, total = FinanceService(session, user).balances(filters, query)
+    return Page(items=items, total=total, page=query.page, page_size=query.page_size)
+
+
+@router.get(
     "/deposits",
     response_model=Page[DepositRow],
     responses=BAD_DATES,
     summary="Advances or security deposits",
 )
 def deposits(
-    user: CanViewAccounts,
+    user: CanViewDeposits,
     session: DbSession,
     query: ListParams,
     filters: Filters,
@@ -92,7 +109,7 @@ def deposits(
     summary="Refunds and retentions of a deposit",
 )
 def deposit_history(
-    user: CanViewAccounts, session: DbSession, payment_id: uuid.UUID
+    user: CanViewDeposits, session: DbSession, payment_id: uuid.UUID
 ) -> list[DepositAdjustmentRead]:
     return FinanceService(session, user).deposit_history(payment_id)
 

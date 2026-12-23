@@ -27,9 +27,12 @@ class Permission(StrEnum):
     MANAGE_INVOICES = "MANAGE_INVOICES"
     VIEW_PAYMENTS = "VIEW_PAYMENTS"
     RECORD_PAYMENTS = "RECORD_PAYMENTS"
+    VIEW_DEPOSITS = "VIEW_DEPOSITS"
     MANAGE_DEPOSITS = "MANAGE_DEPOSITS"
     VIEW_REPORTS = "VIEW_REPORTS"
     EXPORT_REPORTS = "EXPORT_REPORTS"
+    # 23 Dec 2026: deposits and invoice clean-up became separate grants.
+    CLEAN_UP_INVOICES = "CLEAN_UP_INVOICES"
 
 
 class OccupancyStatus(StrEnum):

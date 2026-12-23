@@ -107,8 +107,17 @@ class BookingService:
         status: BookingStatus | None = None,
         window_start: datetime | None = None,
         window_end: datetime | None = None,
+        ended: bool | None = None,
     ) -> tuple[list[BookingRead], int]:
+        """``ended``: True for booking history (finished, cancelled or completed), False for
+        bookings still to come or running."""
         statement = select(Booking)
+        if ended is not None:
+            finished = or_(
+                Booking.end_at <= datetime.now(UTC),
+                Booking.status.in_((BookingStatus.CANCELLED, BookingStatus.COMPLETED)),
+            )
+            statement = statement.where(finished if ended else ~finished)
         for column, value in (
             (Booking.property_id, property_id),
             (Booking.space_id, space_id),

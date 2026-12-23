@@ -177,6 +177,9 @@ def filtered(
     status: str | None = None,
     purpose: Purpose | None = None,
     search: str | None = None,
+    origin: str | None = None,
+    invoice_dates: tuple[date | None, date | None] = (None, None),
+    due_dates: tuple[date | None, date | None] = (None, None),
 ) -> Select[tuple[Invoice]]:
     from app.services.invoice_drafts import LEASE, MAINTENANCE
 
@@ -200,6 +203,18 @@ def filtered(
         statement = statement.where(_billing_day >= first, _billing_day <= last)
     if status:
         statement = statement.where(Invoice.status == status)
+    if origin:
+        statement = statement.where(Invoice.origin == origin)
+    for column, (first, last) in (
+        (Invoice.invoice_date, invoice_dates),
+        (Invoice.due_date, due_dates),
+    ):
+        if first and last and first > last:
+            raise BadRequestError("The start date must be on or before the end date.")
+        if first:
+            statement = statement.where(column >= first)
+        if last:
+            statement = statement.where(column <= last)
     if purpose == "LEASE":
         statement = statement.where(_only(ChargeCategory.SPACE_FEE, LEASE.key))
     elif purpose == "MAINTENANCE":
@@ -300,6 +315,7 @@ def rows_for(session: Session, actor: AppUser, invoices: list[Invoice]) -> list[
                 "reference": i.reference,
                 "invoice_number": i.invoice_number,
                 "origin": getattr(i, "origin", "APP"),
+                "automatic": r.automatic,
                 "status": i.status,
                 "payment_state": r.payment_state,
                 "company_id": r.issuer_id,
@@ -328,6 +344,7 @@ def rows_for(session: Session, actor: AppUser, invoices: list[Invoice]) -> list[
                 "gst_treatment": i.gst_treatment,
                 "gst_rate": i.gst_rate,
                 "taxable": r.taxable,
+                **_by_category(r.category_totals),
                 "cgst": r.cgst,
                 "sgst": r.sgst,
                 "tax_amount": r.cgst + r.sgst,
@@ -340,6 +357,16 @@ def rows_for(session: Session, actor: AppUser, invoices: list[Invoice]) -> list[
             }
         )
     return rows
+
+
+def _by_category(totals: Iterable[Any]) -> dict[str, Decimal]:
+    """Rent (space fee), maintenance and additional charges (reimbursements), before GST."""
+    amounts = {t.category: t.amount for t in totals}
+    return {
+        "rent": amounts.get(ChargeCategory.SPACE_FEE, ZERO),
+        "maintenance": amounts.get(ChargeCategory.MAINTENANCE_FEE, ZERO),
+        "additional": amounts.get(ChargeCategory.REIMBURSEMENT_FEE, ZERO),
+    }
 
 
 def ledger(
@@ -371,8 +398,12 @@ def ledger_page(
     property_id: uuid.UUID | None = None,
     tenant_id: uuid.UUID | None = None,
     contract_id: uuid.UUID | None = None,
+    company_id: uuid.UUID | None = None,
+    origin: str | None = None,
     fy: str | None = None,
     month: str | None = None,
+    invoice_dates: tuple[date | None, date | None] = (None, None),
+    due_dates: tuple[date | None, date | None] = (None, None),
     status: str | None = None,
     purpose: Purpose | None = None,
     payment_state: str | None = None,
@@ -396,8 +427,20 @@ def ledger_page(
         status=status,
         purpose=purpose,
         search=search,
+        origin=origin,
+        invoice_dates=invoice_dates,
+        due_dates=due_dates,
     )
     invoices = list(session.scalars(statement))
+    if company_id:
+        from app.services.invoices import InvoiceService
+
+        service = InvoiceService(session, actor)
+        invoices = [
+            i
+            for i in invoices
+            if service._issuer_of(i)[0] == company_id  # noqa: SLF001
+        ]
     today = business_today()
     amounts = sums(session, invoices)
     if payment_state:
@@ -443,6 +486,11 @@ def ledger_page(
         "outstanding": sum((s.outstanding for s in counted), ZERO),
         "overdue_count": len(late),
         "overdue_amount": sum((s.outstanding for s in late), ZERO),
+        # 23 Dec 2026: counts for the Invoices page's summary cards (cancelled left out).
+        "draft_count": sum(1 for s in counted if s.status == InvoiceStatus.DRAFT),
+        "issued_count": sum(1 for s in counted if s.status == InvoiceStatus.ISSUED),
+        "paid_count": sum(1 for s in counted if s.payment_state == "PAID"),
+        "outstanding_count": sum(1 for s in counted if s.outstanding > 0),
     }
     start = (page - 1) * page_size
     return {

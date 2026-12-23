@@ -25,7 +25,7 @@ import csv
 import io
 import uuid
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
 from decimal import Decimal
 from typing import Any
@@ -53,6 +53,7 @@ from app.schemas.finance import (
     DepositAdjustmentRead,
     DepositRow,
     FinanceSummary,
+    TenantBalance,
     TransactionRow,
 )
 from app.services.base import commit, log_activity, page_of
@@ -279,6 +280,46 @@ class FinanceService:
             deposit_retained=retained,
             deposit_refundable=deposit_received - refunded - retained,
         )
+
+    def balances(self, scope: Scope, query: ListQuery) -> tuple[list[TenantBalance], int]:
+        """Each tenant with invoices, advances or deposits in scope, by name. The figures
+        are the summary's, worked out per tenant, so the rows add up to the summary."""
+        scope.check()
+        tenant_ids = set(
+            self.session.scalars(
+                self._invoices(scope).with_only_columns(Account.tenant_id).distinct()
+            )
+        )
+        for purpose in (PaymentPurpose.ADVANCE, PaymentPurpose.SECURITY_DEPOSIT):
+            tenant_ids |= set(
+                self.session.scalars(
+                    self._held(scope, purpose).with_only_columns(Account.tenant_id).distinct()
+                )
+            )
+        if not tenant_ids:
+            return [], 0
+        statement = select(Tenant.id, Tenant.company_name, Tenant.name).where(
+            Tenant.id.in_(tenant_ids)
+        )
+        if query.search:
+            statement = statement.where(
+                or_(
+                    Tenant.name.ilike(f"%{query.search.strip()}%"),
+                    Tenant.company_name.ilike(f"%{query.search.strip()}%"),
+                )
+            )
+        named = sorted(
+            ((t, company or name) for t, company, name in self.session.execute(statement)),
+            key=lambda row: (row[1].lower(), str(row[0])),
+        )
+        start = (query.page - 1) * query.page_size
+        rows = []
+        for tenant_id, name in named[start : start + query.page_size]:
+            figures = self.summary(replace(scope, tenant_id=tenant_id))
+            rows.append(
+                TenantBalance(**figures.model_dump(), tenant_id=tenant_id, tenant_name=name)
+            )
+        return rows, len(named)
 
     def _agreed_deposits(self, scope: Scope) -> Select[Any]:
         statement = select(TenantOccupancy).where(

@@ -154,7 +154,7 @@ def test_a_team_member_gets_only_what_was_granted_and_the_api_enforces_it(
     activity = api.get(f"{ADMIN}/activity", params={"entity_type": "app_users"})
     assert activity.status_code == 200
     messages = " ".join(i["message"] for i in activity.json()["items"])
-    assert "granted Edit company details, View bank details" in messages
+    assert "granted Edit account details, View bank details" in messages
     assert "can no longer sign in" in messages
 
 

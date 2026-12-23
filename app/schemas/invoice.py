@@ -303,6 +303,9 @@ class PaymentRead(ReadSchema):
     company_name: str | None = None
     contract_id: uuid.UUID | None = None
     contract_reference: str | None = None
+    property_name: str | None = Field(
+        default=None, description="From its contract, or the invoices it pays (one property)."
+    )
     external_reference: str | None
     status: PaymentStatus = Field(
         description="RECORDED: pending verification, not counted. VERIFIED: counted. "
@@ -451,6 +454,8 @@ class LedgerRow(ReadSchema):
     outstanding: Decimal
     # Added 15 Dec 2026 for the property-first Invoices page; earlier fields unchanged.
     origin: Literal["APP", "HISTORICAL"] = "APP"
+    # How a draft was made automatically (23 Dec 2026); null when an admin made it.
+    automatic: Literal["MONTHLY", "BOOKING"] | None = None
     property_name: str | None = None
     tenant_name: str | None = None
     space_id: uuid.UUID | None = None
@@ -466,6 +471,12 @@ class LedgerRow(ReadSchema):
     overdue: bool = False
     overdue_days: int | None = None
     overdue_amount: Decimal = Decimal(0)
+    # 23 Dec 2026, for Monthly Billing: the saved lines by category, before GST.
+    rent: Decimal = Field(default=Decimal(0), description="Space fee lines.")
+    maintenance: Decimal = Field(default=Decimal(0), description="Maintenance fee lines.")
+    additional: Decimal = Field(
+        default=Decimal(0), description="Additional charges (reimbursement lines)."
+    )
 
 
 class LedgerTotals(BaseModel):
@@ -479,6 +490,10 @@ class LedgerTotals(BaseModel):
     outstanding: Decimal
     overdue_count: int
     overdue_amount: Decimal
+    draft_count: int = 0
+    issued_count: int = 0
+    paid_count: int = Field(default=0, description="Issued and fully paid.")
+    outstanding_count: int = Field(default=0, description="Issued with something left to pay.")
 
 
 class LedgerPage(BaseModel):

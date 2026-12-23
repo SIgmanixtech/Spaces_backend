@@ -4,14 +4,17 @@ lines and of verified payments, and GST at the rate on the invoice. Deposits and
 are never invoiced or paid here."""
 
 import uuid
+from datetime import date
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Query, Response, UploadFile
 
 from app.api.dependencies import (
+    CanCleanUpInvoices,
     CanManageInvoices,
     CanRecordPayments,
     CanViewAccounts,
+    CanViewDeposits,
     CanViewPayments,
     DbSession,
     ListParams,
@@ -19,7 +22,7 @@ from app.api.dependencies import (
 from app.api.responses import NOT_FOUND, PROTECTED, _error
 from app.api.v1.endpoints.files import Storage, StorageFactory
 from app.core.errors import ConflictError
-from app.models.enums import InvoiceStatus, PaymentPurpose, PaymentStatus
+from app.models.enums import InvoiceStatus, PaymentMethod, PaymentPurpose, PaymentStatus
 from app.schemas.agreement import LinkRead
 from app.schemas.common import Page
 from app.schemas.invoice import (
@@ -213,8 +216,19 @@ def invoice_ledger(
     property_id: uuid.UUID | None = None,
     tenant_id: uuid.UUID | None = None,
     contract_id: uuid.UUID | None = None,
+    company_id: Annotated[
+        uuid.UUID | None, Query(description="The issuing billing entity (worked out for drafts).")
+    ] = None,
+    origin: Annotated[
+        Literal["APP", "HISTORICAL"] | None,
+        Query(description="APP: made in this app. HISTORICAL: recorded from before it."),
+    ] = None,
     financial_year: Annotated[str | None, Query(pattern=r"^[0-9]{4}-[0-9]{2}$")] = None,
     month: Annotated[str | None, Query(pattern=r"^[0-9]{4}-(0[1-9]|1[0-2])$")] = None,
+    invoice_date_from: date | None = None,
+    invoice_date_to: date | None = None,
+    due_date_from: date | None = None,
+    due_date_to: date | None = None,
     status: InvoiceStatus | None = None,
     purpose: Literal["LEASE", "MAINTENANCE"] | None = None,
     payment_state: Literal["UNPAID", "PARTLY_PAID", "PAID"] | None = None,
@@ -233,8 +247,12 @@ def invoice_ledger(
             property_id=property_id,
             tenant_id=tenant_id,
             contract_id=contract_id,
+            company_id=company_id,
+            origin=origin,
             fy=financial_year,
             month=month,
+            invoice_dates=(invoice_date_from, invoice_date_to),
+            due_dates=(due_date_from, due_date_to),
             status=status,
             purpose=purpose,
             payment_state=payment_state,
@@ -302,7 +320,7 @@ def billing_month_view(
     response_model=CleanupPreview,
     summary="Every invoice, and which drafts may be unwanted (a dry run)",
 )
-def invoice_cleanup_preview(admin: CanManageInvoices, session: DbSession) -> CleanupPreview:
+def invoice_cleanup_preview(admin: CanCleanUpInvoices, session: DbSession) -> CleanupPreview:
     """Nothing changes. Only a draft made by hand can be deleted; an automatic draft is
     cancelled with a reason; an issued invoice is cancelled, never deleted."""
     return CleanupPreview.model_validate(InvoiceCleanup(session, admin).preview())
@@ -315,7 +333,7 @@ def invoice_cleanup_preview(admin: CanManageInvoices, session: DbSession) -> Cle
     summary="Delete a draft made by hand (type its reference to confirm)",
 )
 def delete_draft_invoice(
-    admin: CanManageInvoices, session: DbSession, invoice_id: uuid.UUID, body: DeleteDraft
+    admin: CanCleanUpInvoices, session: DbSession, invoice_id: uuid.UUID, body: DeleteDraft
 ) -> Response:
     InvoiceCleanup(session, admin).delete_draft(invoice_id, body.confirm)
     return Response(status_code=204)
@@ -452,6 +470,11 @@ def list_payments(
     unallocated: bool = False,
     purpose: PaymentPurpose | None = None,
     company_profile_id: uuid.UUID | None = None,
+    tenant_id: uuid.UUID | None = None,
+    property_id: uuid.UUID | None = None,
+    method: PaymentMethod | None = None,
+    paid_from: date | None = None,
+    paid_to: date | None = None,
 ) -> Page[PaymentRead]:
     """``unallocated``: recorded or verified payments with money not allocated yet (never a
     security deposit). ``purpose``: invoice payments, advances or security deposits."""
@@ -463,6 +486,11 @@ def list_payments(
         unallocated=unallocated,
         purpose=purpose,
         company_profile_id=company_profile_id,
+        tenant_id=tenant_id,
+        property_id=property_id,
+        method=method,
+        paid_from=paid_from,
+        paid_to=paid_to,
     )
     return Page(items=items, total=total, page=query.page, page_size=query.page_size)
 
@@ -596,7 +624,7 @@ def balances(
 
 @router.get("/billing/deposits", response_model=list[DepositRow], summary="Security deposits")
 def deposits(
-    admin: CanViewAccounts, session: DbSession, account_id: uuid.UUID | None = None
+    admin: CanViewDeposits, session: DbSession, account_id: uuid.UUID | None = None
 ) -> list[DepositRow]:
     """Agreed in approved contracts; held for the tenant, never revenue (BR-030)."""
     return InvoiceService(session, admin).deposits(account_id)

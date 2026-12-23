@@ -22,15 +22,16 @@ from app.services.base import commit, log_activity
 
 PERMISSION_INFO: dict[Permission, tuple[str, str]] = {
     Permission.VIEW_ACCOUNTS: (
-        "View accounts",
-        "Open My Accounts: billing entities, balances, invoices and contracts (read only).",
+        "View My Accounts",
+        "Open My Accounts: billing entities, invoices, monthly billing, contracts, spaces and "
+        "bookings (read only).",
     ),
     Permission.VIEW_BANK_DETAILS: (
         "View bank details",
         "See full account numbers, IFSC and UPI ids. Without it they are masked.",
     ),
     Permission.EDIT_COMPANY_DETAILS: (
-        "Edit company details",
+        "Edit account details",
         "Change a billing entity's name, address, GST, signatory, logo and signature.",
     ),
     Permission.EDIT_BANK_DETAILS: ("Edit bank details", "Change a billing entity's bank account."),
@@ -43,15 +44,24 @@ PERMISSION_INFO: dict[Permission, tuple[str, str]] = {
         "Record payments",
         "Record, verify, reject, reverse and allocate payments.",
     ),
+    Permission.VIEW_DEPOSITS: (
+        "View deposits",
+        "See advances and security deposits received, used, refunded and retained.",
+    ),
     Permission.MANAGE_DEPOSITS: (
         "Manage deposits",
         "Refund or retain security deposits.",
     ),
     Permission.VIEW_REPORTS: (
-        "View financial reports",
-        "Balance summaries and transaction history.",
+        "View balances",
+        "Balances per tenant and the transaction history.",
     ),
     Permission.EXPORT_REPORTS: ("Export financial reports", "Download transaction history as CSV."),
+    Permission.CLEAN_UP_INVOICES: (
+        "Access invoice clean-up",
+        "Review unwanted drafts and delete a draft made by hand (issued invoices are never "
+        "deleted).",
+    ),
 }
 
 
