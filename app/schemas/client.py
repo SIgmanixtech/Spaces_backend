@@ -361,6 +361,20 @@ class CustomerBookingCancel(InputSchema):
     reason: str | None = Field(default=None, max_length=500)
 
 
+class CustomerPaymentDetails(ReadSchema):
+    """Where to pay for a booking (owner request, 24 Dec 2026): the bank account and UPI id
+    of the company that bills the space. Online payment is not offered yet."""
+
+    payee: str = Field(description="The company's legal name.")
+    bank_name: str | None
+    bank_account_name: str | None
+    bank_account_number: str | None
+    bank_ifsc: str | None
+    bank_branch: str | None
+    upi_id: str | None
+    reference: str = Field(description="The booking reference, to quote with the payment.")
+
+
 class CustomerBooking(ReadSchema):
     id: uuid.UUID
     reference: str

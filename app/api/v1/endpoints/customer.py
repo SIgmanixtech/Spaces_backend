@@ -26,7 +26,10 @@ from app.core.errors import ForbiddenError, NotFoundError
 from app.core.rate_limit import limit_message, limit_sign_in
 from app.core.security import TokenVerifier
 from app.models.agreement import BookingDocument, ContractDocument
+from app.models.company import CompanyProfile
 from app.models.enums import BookingStatus
+from app.models.property import Property
+from app.models.space import Space
 from app.models.user import AppUser
 from app.schemas.agreement import AgreementDetails, AgreementRead, DocumentRead, LinkRead
 from app.schemas.auth import SessionRead
@@ -40,6 +43,7 @@ from app.schemas.client import (
     CustomerContract,
     CustomerDashboard,
     CustomerGroupBookingCreate,
+    CustomerPaymentDetails,
     CustomerProfile,
     CustomerProfileUpdate,
     CustomerRegistration,
@@ -218,6 +222,41 @@ def my_booking(
     user: SignedInCustomer, session: DbSession, booking_id: uuid.UUID
 ) -> CustomerBooking:
     return CustomerService(session, user).booking(booking_id)
+
+
+@router.get(
+    "/bookings/{booking_id}/payment-details",
+    response_model=CustomerPaymentDetails | None,
+    responses={**PROTECTED, **NOT_FOUND},
+    summary="Bank and UPI details to pay for my booking",
+)
+def my_booking_payment_details(
+    user: SignedInCustomer, session: DbSession, booking_id: uuid.UUID
+) -> CustomerPaymentDetails | None:
+    """The company that bills the space, as on its invoices: the space's default issuer,
+    else the property's company. None when the booking is cancelled, or when no bank account
+    or UPI id is recorded (the property team then shares the details)."""
+    booking = CustomerService(session, user).own_booking(booking_id)
+    if booking.status == BookingStatus.CANCELLED.value:
+        return None
+    space = session.get(Space, booking.space_id)
+    prop = session.get(Property, booking.property_id)
+    profile_id = (space.default_issuer_id if space else None) or (
+        prop.company_profile_id if prop else None
+    )
+    profile = session.get(CompanyProfile, profile_id) if profile_id else None
+    if profile is None or not (profile.bank_account_number or profile.upi_id):
+        return None
+    return CustomerPaymentDetails(
+        payee=profile.legal_name,
+        bank_name=profile.bank_name,
+        bank_account_name=profile.bank_account_name or profile.legal_name,
+        bank_account_number=profile.bank_account_number,
+        bank_ifsc=profile.bank_ifsc,
+        bank_branch=profile.bank_branch,
+        upi_id=profile.upi_id,
+        reference=booking.reference,
+    )
 
 
 @router.get(
